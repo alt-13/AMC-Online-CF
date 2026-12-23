@@ -678,10 +678,16 @@ const _mqListener = (e: MediaQueryListEvent) => { mode.value = e.matches ? "mobi
 _mq.addEventListener("change", _mqListener);
 
 // Esc closes the poster lightbox; F6 opens the OMDb fetch dialog (matches the
-// self-hosted MovieForm shortcut).
+// self-hosted MovieForm shortcut); Ctrl/Cmd+S saves.
 const _keyListener = (e: KeyboardEvent) => {
   if (e.key === "Escape") lightboxOpen.value = false;
   else if (e.key === "F6") { e.preventDefault(); if (form.id) omdbOpen.value = true; }
+  // Not with Alt: AltGr reports as Ctrl+Alt, and AltGr+S types "ś" on Polish layouts.
+  else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
+    e.preventDefault(); // always, or the browser offers to save the page
+    // An open dialog (here or in the list view) owns the keyboard.
+    if (dirty.value && !saving.value && !document.querySelector('[aria-modal="true"]')) void save();
+  }
 };
 window.addEventListener("keydown", _keyListener);
 

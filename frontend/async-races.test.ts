@@ -184,6 +184,29 @@ describe("MovieDetail", () => {
     expect(s.dirty).toBe(false);
   });
 
+  it("saves on Ctrl+S, only when dirty and no dialog is open", async () => {
+    const { s, cf } = await setup();
+    let dialog: object | null = null;
+    vi.stubGlobal("document", { querySelector: () => dialog });
+    const press = async (over: object = {}) => {
+      const e = { key: "s", ctrlKey: true, preventDefault: vi.fn(), ...over };
+      s._keyListener(e);
+      await settle();
+      return e.preventDefault;
+    };
+    expect(await press()).toHaveBeenCalled(); // clean: no save, no browser dialog either
+    s.form.original_title = "x";
+    await settle();
+    expect(await press({ altKey: true })).not.toHaveBeenCalled();
+    dialog = {};
+    await press();
+    expect(cf.updateMovie).not.toHaveBeenCalled();
+    dialog = null;
+    await press();
+    expect(cf.updateMovie).toHaveBeenCalledOnce();
+    expect(s.dirty).toBe(false);
+  });
+
   it("does not apply a save response to another film", async () => {
     const d = deferred<unknown>();
     const { s, props } = await setup({ updateMovie: vi.fn(() => d.promise) });
