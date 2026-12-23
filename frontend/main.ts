@@ -8,8 +8,8 @@ import { createApp } from "vue";
 import { polyfillCountryFlagEmojis } from "country-flag-emoji-polyfill";
 import PrimeVue from "primevue/config";
 import Tooltip from "primevue/tooltip";
-import { definePreset } from "@primevue/themes";
-import Aura from "@primevue/themes/aura";
+import { definePreset } from "@primeuix/themes";
+import Aura from "@primeuix/themes/aura";
 import "primeicons/primeicons.css";
 import "./theme.css";
 import { applyTheme, watchSystemTheme } from "./theme";
@@ -171,6 +171,7 @@ const CinemaPreset = definePreset(Aura, {
         // `focusColor`, not `color`: the stylesheet reads
         // dt('inputchips.chip.focus.color') for the focused chip, so a plain
         // `color` here emits --p-inputchips-chip-color, which nothing consumes.
+        // @ts-expect-error @primeuix/themes 2.x types omit chip.focusColor, but the stylesheet reads it (above).
         dark: { chip: { focusBackground: "#3a3a60", focusColor: "#f5efe6" } },
       },
     },
