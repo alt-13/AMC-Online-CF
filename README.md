@@ -50,7 +50,7 @@ that keep `.amc` export byte-exact.
 
 ## Requirements
 
-- Node.js 20+
+- Node.js 22.19+
 - A Cloudflare account (for deploy) with Workers, D1, and R2 available.
 - **For Google Drive, OneDrive or Dropbox sync only:** your own OAuth client ID
   (Drive: and its client secret) — about five minutes in the Google Cloud Console
