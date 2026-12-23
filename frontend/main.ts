@@ -171,8 +171,11 @@ const CinemaPreset = definePreset(Aura, {
         // `focusColor`, not `color`: the stylesheet reads
         // dt('inputchips.chip.focus.color') for the focused chip, so a plain
         // `color` here emits --p-inputchips-chip-color, which nothing consumes.
-        // @ts-expect-error @primeuix/themes 2.x types omit chip.focusColor, but the stylesheet reads it (above).
-        dark: { chip: { focusBackground: "#3a3a60", focusColor: "#f5efe6" } },
+        dark: { chip: {
+          focusBackground: "#3a3a60",
+          // @ts-expect-error @primeuix/themes 2.x types omit chip.focusColor, but the stylesheet reads it (above).
+          focusColor: "#f5efe6",
+        } },
       },
     },
     // Same ramp problem, one level down: Aura's dark button tokens use
