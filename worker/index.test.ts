@@ -1,0 +1,545 @@
+// The real Worker behind the real browser import/export, on in-memory SQLite
+// (schema.sql + every migration, as a fresh deploy applies them) and a Map for
+// R2. Covers what stubbed fetchers cannot: the stored state between requests.
+
+import { readFileSync, readdirSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import worker from "./index";
+import { createAccessToken } from "./auth";
+import type { Env } from "./db";
+import { importAmcFile, type AuthedFetch } from "../browser/import";
+import { exportAmcFile } from "../browser/export";
+import { parseCatalog, serializeCatalog } from "../amc/parser";
+import { deriveStatus } from "../frontend/syncstatus";
+import { MAX_INT32, type AMCCatalog, type AMCMovie } from "../amc/types";
+
+const T = "tenant";
+let sql: DatabaseSync;
+let env: Env;
+let store: Map<string, Uint8Array>;
+let token: string;
+/** Makes the next matching request answer 500 without reaching the Worker. */
+let failOn: string | null;
+/** Objects per R2 list page. */
+let r2Page: number;
+
+beforeEach(async () => {
+  sql = new DatabaseSync(":memory:");
+  sql.exec(readFileSync("schema.sql", "utf8"));
+  for (const f of readdirSync("migrations").sort()) sql.exec(readFileSync(`migrations/${f}`, "utf8"));
+  sql.exec(`INSERT INTO users VALUES ('${T}','a','a','x',0)`);
+  const prepare = (q: string, b: never[] = []) => ({
+    bind: (...x: never[]) => prepare(q, x),
+    first: async () => sql.prepare(q).get(...b) ?? null,
+    all: async () => ({ results: sql.prepare(q).all(...b) }),
+    run: async () => ({
+      results: sql.prepare(q).all(...b), // like D1, also for RETURNING
+      meta: { changes: Number(sql.prepare("SELECT changes() AS n").get()!.n) },
+    }),
+  });
+  store = new Map();
+  env = {
+    AUTH_SECRET: "s3cret",
+    DB: {
+      prepare,
+      batch: async (stmts: Array<{ run: () => Promise<unknown> }>) => {
+        sql.exec("BEGIN");
+        try {
+          const results = [];
+          for (const s of stmts) results.push(await s.run());
+          sql.exec("COMMIT");
+          return results;
+        } catch (e) {
+          sql.exec("ROLLBACK");
+          throw e;
+        }
+      },
+    },
+    R2: {
+      put: async (k: string, v: Uint8Array) => void store.set(k, v),
+      get: async (k: string) => (store.has(k) ? { body: store.get(k), httpEtag: '"x"' } : null),
+      delete: async (k: string | string[]) => [k].flat().forEach((x) => store.delete(x)),
+      list: async ({ prefix, cursor = "" }: { prefix: string; cursor?: string }) => {
+        const keys = [...store.keys()].filter((k) => k.startsWith(prefix) && k > cursor).sort();
+        const page = keys.slice(0, r2Page);
+        return {
+          objects: page.map((key) => ({ key, uploaded: new Date() })),
+          truncated: keys.length > page.length, cursor: page.at(-1),
+        };
+      },
+    },
+  } as unknown as Env;
+  token = await createAccessToken("s3cret", T, Math.floor(Date.now() / 1000));
+  failOn = null;
+  r2Page = 1000;
+});
+
+const send: AuthedFetch = async (path, init = {}, extra = {}) => {
+  if (failOn && path.startsWith(failOn)) return new Response("boom", { status: 500 });
+  const { cache: _, ...rest } = init;
+  return worker.fetch(
+    new Request(`http://x${path}`, { ...rest, headers: { ...extra, authorization: `Bearer ${token}` } }),
+    env,
+  );
+};
+const api = async (path: string, method = "GET", body?: unknown) =>
+  (await (await send(path, { method, body: body && JSON.stringify(body) } as RequestInit)).json()) as any;
+
+const film = (number: number, title: string, over: Partial<AMCMovie> = {}): AMCMovie => ({
+  number, date: 1, dateWatched: 0, userRating: -1, rating: -1, year: 2000,
+  length: 1, videoBitrate: -1, audioBitrate: -1, disks: 1, colorTag: 0,
+  checked: false, media: "", mediaType: "", source: "", borrower: "",
+  originalTitle: title, translatedTitle: "", director: "", producer: "",
+  writer: "", composer: "", country: "", category: "", certification: "",
+  actors: "", url: "", description: "", comments: "", filePath: "",
+  videoFormat: "", audioFormat: "", resolution: "", framerate: "",
+  languages: "", subtitles: "", size: "",
+  picture: { picPath: "", picData: new Uint8Array(0) },
+  customFieldValues: [], extras: [], ...over,
+});
+const pic = (...bytes: number[]) => ({ picPath: ".jpg", picData: new Uint8Array(bytes) });
+const library = (movies: AMCMovie[], over: Partial<AMCCatalog> = {}): AMCCatalog => ({
+  version: 42, name: "N", mail: "", site: "", description: "", cfpColumnSettings: "",
+  cfpGuiProperties: "", customFieldDefs: [], movies, ...over,
+});
+const amc = (c: AMCCatalog) => serializeCatalog(c);
+const importBytes = (bytes: Uint8Array, over = {}) =>
+  importAmcFile(new Blob([bytes as BlobPart]), { tenantId: T, fetcher: send, ...over });
+const exported = async (id: string, pageSize?: number) =>
+  new Uint8Array(await (await exportAmcFile(id, { tenantId: T, fetcher: send, pageSize })).arrayBuffer());
+const listed = async (id: string) => (await api("/api/catalogs")).find((c: { id: string }) => c.id === id);
+const movies = async (id: string) => (await api(`/api/catalog/${id}/movies`)).movies;
+
+describe("shared poster blobs (rule 15)", () => {
+  const extra = {
+    checked: false, tag: "", title: "x", category: "", url: "", description: "",
+    comments: "", createdBy: "", picture: pic(1, 2, 3),
+  };
+
+  it("survive deleting one of the films using them", async () => {
+    const id = await importBytes(amc(library([
+      film(1, "A", { picture: pic(1, 2, 3) }), film(2, "B", { picture: pic(1, 2, 3), extras: [extra] }),
+    ])));
+    await api(`/api/movies/${(await movies(id))[0].id}`, "DELETE");
+    expect(Array.from(parseCatalog(await exported(id)).movies[0].picture.picData)).toEqual([1, 2, 3]);
+  });
+
+  it("survive removing an extra using them", async () => {
+    const id = await importBytes(amc(library([film(1, "A", { picture: pic(1, 2, 3), extras: [extra] })])));
+    await api(`/api/movies/${(await movies(id))[0].id}`, "PUT", { extras: [] });
+    expect(parseCatalog(await exported(id)).movies[0].extras).toEqual([]);
+  });
+
+  it("but a legacy per-movie key is still deleted with its film", async () => {
+    const id = await importBytes(amc(library([film(1, "A")])));
+    const movieId = (await movies(id))[0].id;
+    const key = `${T}/${id}/${movieId}.jpg`;
+    store.set(key, new Uint8Array([1]));
+    await api(`/api/movies/${movieId}`, "PUT", { poster_key: key, pic_path: ".jpg" });
+    await api(`/api/movies/${movieId}`, "DELETE");
+    expect(store.has(key)).toBe(false);
+  });
+});
+
+describe("byte identity through the Worker (rule 1)", () => {
+  it("keeps the film order of the file, across pages, with posters and extras", async () => {
+    const extra = (title: string) => ({
+      checked: false, tag: "", title, category: "", url: "", description: "",
+      comments: "", createdBy: "", picture: pic(9),
+    });
+    const source = amc(library([
+      film(5, "Z", { extras: [extra("e1"), extra("e2")] }), film(1, "B", { picture: pic(4) }),
+      film(1, "A"), film(9, "C", { extras: [extra("e3")] }), film(0, "D"),
+    ]));
+    const id = await importBytes(source, { chunkSize: 2 });
+    expect(await exported(id, 2)).toEqual(source);
+    // The listing keeps its own order.
+    expect((await movies(id)).map((m: { original_title: string }) => m.original_title)).toEqual(["C", "Z", "A", "B", "D"]);
+  });
+
+  it("shows the filename of an unnamed file but does not write it into the export", async () => {
+    const source = amc(library([film(1, "A")], { name: "" }));
+    const id = await importBytes(source, { fallbackName: "Filme" });
+    expect((await listed(id)).name).toBe("Filme");
+    expect((await api(`/api/catalog/${id}/info`)).name).toBe("Filme");
+    expect(await exported(id)).toEqual(source);
+  });
+
+  it("shows the file's own name when it has one", async () => {
+    const id = await importBytes(amc(library([film(1, "A")])), { fallbackName: "Filme" });
+    expect((await listed(id)).name).toBe("N");
+  });
+});
+
+describe("export version", () => {
+  it("writes v4.2 once an old library holds v4.2 data", async () => {
+    const source = amc(library([film(1, "A")], { version: 40 }));
+    const id = await importBytes(source);
+    expect(await exported(id)).toEqual(source);
+    await api(`/api/movies/${(await movies(id))[0].id}`, "PUT", { user_rating: 90 });
+    const out = parseCatalog(await exported(id));
+    expect([out.version, out.movies[0].userRating]).toEqual([42, 90]);
+  });
+});
+
+describe("re-import", () => {
+  const synced = async (c: AMCCatalog) => {
+    const id = await importBytes(amc(c), { sourceRef: "drive:f:x.amc" });
+    await api(`/api/catalog/${id}/sync-state`, "POST", {
+      synced_rev: (await listed(id)).content_rev, content_hash: "h", remote_fingerprint: "OLD", remote_size: 5,
+    });
+    expect(deriveStatus(await listed(id)).kind).toBe("synced");
+    return id;
+  };
+
+  it("takes over the new file's header", async () => {
+    const id = await synced(library([film(1, "A")], { version: 40 }));
+    const cyrillic = "\uDCCF\uDCF0\uDCE8\uDCE2\uDCE5\uDCF2 \uDCEC\uDCE8\uDCF0";
+    const next = amc(library([film(1, cyrillic, { writer: cyrillic, userRating: 80 })], {
+      name: "New", mail: "m", site: "s", description: "d", cfpColumnSettings: "c", cfpGuiProperties: "g",
+    }));
+    await importBytes(next, { reimportInto: id });
+    expect(await exported(id)).toEqual(next);
+    expect((await listed(id)).source_ref).toBe("drive:f:x.amc");
+  });
+
+  it.each(["/api/import/custom-field-defs", "/api/import/movies"])(
+    "reads as a conflict, not as synced or pushable, when %s fails", async (step) => {
+      const id = await synced(library([film(1, "A")]));
+      failOn = step;
+      await expect(importBytes(amc(library([film(1, "B")])), { reimportInto: id })).rejects.toThrow();
+      expect(deriveStatus(await listed(id)).kind).toBe("conflict");
+      expect((await listed(id)).content_hash).toBe(""); // what blocks "Push mine"
+
+      // A check pass that was already running must not revive the old baseline.
+      await api("/api/catalogs/remote-state", "POST", {
+        states: [{ id, state: "match", remote_fingerprint: "OLD", remote_size: 5 }],
+      });
+      expect(deriveStatus(await listed(id)).kind).toBe("conflict");
+    });
+
+  it("drops nothing, and says 409, when the library moved past the agreed revision", async () => {
+    const extra = {
+      checked: false, tag: "", title: "x", category: "", url: "", description: "",
+      comments: "", createdBy: "", picture: pic(1),
+    };
+    const source = library([film(1, "A", { customFieldValues: ["v"], extras: [extra] })], {
+      customFieldDefs: [{
+        tag: "T", name: "T", fieldExt: "", fieldType: "ftString", defaultValue: "", mediaInfo: "",
+        multiValues: false, multiValuesSep: 44, multiValuesRmp: false, multiValuesPatch: false,
+        excludedInScripts: false, guiProperties: "", listValues: [],
+        listAutoAdd: false, listSort: false, listAutoComplete: false, listUseCatalogValues: false,
+      }],
+    });
+    const id = await synced(source);
+    const before = await listed(id);
+    await expect(importBytes(amc(library([film(1, "B")])), { reimportInto: id, agreedRev: before.content_rev - 1 }))
+      .rejects.toMatchObject({ status: 409 });
+    expect(await listed(id)).toEqual(before);
+    expect(await exported(id)).toEqual(amc(source));
+    expect((await send(`/api/catalog/${id}/reimport-begin?rev=x`, { method: "POST" })).status).toBe(400);
+    expect(await listed(id)).toEqual(before);
+  });
+
+  it("replaces it at the agreed revision, without checking the sweep's continuations", async () => {
+    const id = await synced(library([film(1, "A")]));
+    const old = Array.from({ length: 9 }, (_, i) => `${T}/${id}/old${i}.jpg`);
+    for (const k of old) store.set(k, new Uint8Array([1]));
+    r2Page = 1; // 4 pages per request, so two continuations
+    const { content_rev } = await listed(id);
+    const begins: string[] = [];
+    const fetcher: AuthedFetch = (path, ...rest) => {
+      if (path.includes("reimport-begin")) begins.push(path);
+      return send(path, ...rest);
+    };
+    const next = amc(library([film(1, "B")]));
+    await importBytes(next, { reimportInto: id, agreedRev: content_rev, fetcher });
+    expect(begins.length).toBeGreaterThan(1);
+    expect(begins.every((p) => p.includes(`rev=${content_rev}`))).toBe(true);
+    expect(old.some((k) => store.has(k))).toBe(false);
+    expect(await exported(id)).toEqual(next);
+  });
+
+  const state = (id: string, body: object) =>
+    send(`/api/catalog/${id}/sync-state`, {
+      method: "POST", body: JSON.stringify({ content_hash: "p", remote_fingerprint: "P", remote_size: 1, ...body }),
+    });
+  const titles = async (id: string) => parseCatalog(await exported(id)).movies.map((m) => m.originalTitle);
+  /** Runs `act` once, right before the nth request to `path`. */
+  const before = (path: string, nth: number, act: () => Promise<unknown>): AuthedFetch => async (p, ...rest) => {
+    if (p.startsWith(path) && --nth === 0) await act();
+    return send(p, ...rest);
+  };
+  const three = (t: string) => library([film(1, `${t}1`), film(2, `${t}2`), film(3, `${t}3`)]);
+
+  it("a push that ends after a re-import began does not clear its marker", async () => {
+    const id = await synced(library([film(1, "A")]));
+    const { content_rev } = await listed(id);
+    failOn = "/api/import/movies";
+    await expect(importBytes(amc(three("B")), { reimportInto: id })).rejects.toThrow();
+    const row = await listed(id);
+    expect((await state(id, { synced_rev: content_rev })).status).toBe(409);
+    expect(await listed(id)).toEqual(row);
+    expect(row.content_hash).toBe("");
+  });
+
+  describe("two overlapping pushes, the older one ending last", () => {
+    /** Library with an edit that device B pushed while A was uploading `older`. */
+    const overlapped = async () => {
+      const id = await synced(library([film(1, "A")]));
+      const older = { synced_rev: (await listed(id)).content_rev };
+      await api(`/api/catalog/${id}/movies`, "POST", { original_title: "mine" });
+      const newer = { synced_rev: (await listed(id)).content_rev, content_hash: "b", remote_fingerprint: "B" };
+      expect((await state(id, newer)).status).toBe(200);
+      return { id, older, newer };
+    };
+
+    it("leaves the newer edits pending, in conflict with the older file", async () => {
+      const { id, older, newer } = await overlapped();
+      const agreed = await listed(id);
+      expect(deriveStatus(agreed).kind).toBe("synced");
+      expect((await state(id, older)).status).toBe(409);
+      expect((await state(id, older)).status).toBe(409); // resent
+      const row = await listed(id);
+      expect(deriveStatus(row)).toEqual({ kind: "conflict", pending: 1 });
+      expect(row).toMatchObject({ content_hash: "b", remote_fingerprint: "B", updated_at: agreed.updated_at });
+      // "No unsynced changes" was agreed to in a dialog opened before.
+      await expect(importBytes(amc(three("B")), { reimportInto: id, agreedRev: agreed.content_rev }))
+        .rejects.toMatchObject({ status: 409 });
+      expect(await titles(id)).toEqual(["A", "mine"]);
+      // "Push mine" settles it.
+      expect((await state(id, { ...newer, synced_rev: row.content_rev })).status).toBe(200);
+      expect(deriveStatus(await listed(id)).kind).toBe("synced");
+    });
+
+    it("a repeated report of the newer one is no conflict", async () => {
+      const { id, newer } = await overlapped();
+      expect((await state(id, newer)).status).toBe(200);
+      expect(deriveStatus(await listed(id)).kind).toBe("synced");
+    });
+
+    it("adds no revision when edits are pending anyway", async () => {
+      const { id, older } = await overlapped();
+      await api(`/api/catalog/${id}/movies`, "POST", {});
+      const { content_rev } = await listed(id);
+      expect((await state(id, older)).status).toBe(409);
+      expect(await listed(id)).toMatchObject({ content_rev, remote_state: "differs" });
+    });
+  });
+
+  it("a push refused by an unfinished re-import reads as a conflict, not as a missing file", async () => {
+    const id = await synced(library([film(1, "A")]));
+    const { content_rev } = await listed(id);
+    failOn = "/api/import/movies";
+    await expect(importBytes(amc(three("B")), { reimportInto: id })).rejects.toThrow();
+    await api("/api/catalogs/remote-state", "POST", { states: [{ id, state: "missing" }] });
+    expect((await state(id, { synced_rev: content_rev })).status).toBe(409);
+    expect(deriveStatus(await listed(id)).kind).toBe("conflict");
+  });
+
+  it("accepts its own resent sync state, without reviving an old verdict", async () => {
+    const id = await synced(library([film(1, "A")]));
+    let done = {};
+    await importBytes(amc(three("B")), { reimportInto: id, onCommitted: (s: object) => { done = s; } });
+    expect((await state(id, done)).status).toBe(200);
+    await api("/api/catalogs/remote-state", "POST", { states: [{ id, state: "differs" }] });
+    const row = await listed(id);
+    expect((await state(id, done)).status).toBe(200);
+    expect((await state(id, { ...done, content_hash: "other" })).status).toBe(409);
+    expect((await state(id, { ...done, remote_fingerprint: "other" })).status).toBe(409);
+    expect(await listed(id)).toEqual(row);
+  });
+
+  it("nor replaces the baseline of one that finished meanwhile", async () => {
+    const id = await synced(library([film(1, "A")]));
+    const { content_rev } = await listed(id);
+    let done = {};
+    await importBytes(amc(three("B")), { reimportInto: id, onCommitted: (s: object) => { done = s; } });
+    expect((await state(id, { ...done, remote_fingerprint: "R" })).status).toBe(200);
+    expect(deriveStatus(await listed(id)).kind).toBe("synced");
+    expect((await state(id, { synced_rev: content_rev })).status).toBe(409);
+    expect((await listed(id)).remote_fingerprint).toBe("R");
+    // Pushing the re-imported rows is an ordinary push, also when repeated.
+    const now = { synced_rev: (await listed(id)).content_rev };
+    expect([(await state(id, now)).status, (await state(id, now)).status]).toEqual([200, 200]);
+  });
+
+  it.each([
+    ["the defs", "/api/import/custom-field-defs", 1],
+    ["the first films", "/api/import/movies", 1],
+    ["the last films", "/api/import/movies", 3],
+  ])("one overtaken before %s writes nothing more and records nothing", async (_n, path, nth) => {
+    const id = await synced(library([film(1, "A")]));
+    const newer = amc(library([film(7, "B")], { name: "Newer" }));
+    const committed: object[] = [];
+    const onCommitted = (s: object) => { committed.push(s); };
+    const fetcher = before(path, nth, () => importBytes(newer, { reimportInto: id, onCommitted }));
+    const older = vi.fn();
+    await expect(importBytes(amc(three("A")), { reimportInto: id, chunkSize: 1, fetcher, onCommitted: older }))
+      .rejects.toThrow(/Another re-import/);
+    expect(older).not.toHaveBeenCalled();
+    expect(await exported(id)).toEqual(newer);
+    expect((await state(id, committed[0])).status).toBe(200);
+    expect(deriveStatus(await listed(id)).kind).toBe("synced");
+  });
+
+  it("one overtaken after its last film cannot record its state over the newer one's marker", async () => {
+    const id = await synced(library([film(1, "A")]));
+    let done = {};
+    await importBytes(amc(three("A")), { reimportInto: id, onCommitted: (s: object) => { done = s; } });
+    failOn = "/api/import/movies";
+    await expect(importBytes(amc(three("B")), { reimportInto: id })).rejects.toThrow();
+    expect((await state(id, done)).status).toBe(409);
+    expect((await listed(id)).content_hash).toBe("");
+  });
+
+  it("a newer one interleaved with the older one's films keeps only its own", async () => {
+    const id = await synced(library([film(1, "A")]));
+    let older!: Promise<unknown>;
+    let resume!: () => void;
+    let reached!: () => void;
+    const paused = new Promise<void>((r) => { reached = r; });
+    const gate = new Promise<void>((r) => { resume = r; });
+    older = importBytes(amc(three("A")), {
+      reimportInto: id, chunkSize: 1, fetcher: before("/api/import/movies", 2, () => { reached(); return gate; }),
+    }).catch((e) => e);
+    await paused;
+    const fetcher = before("/api/import/movies", 2, async () => { resume(); await older; });
+    await importBytes(amc(three("B")), { reimportInto: id, chunkSize: 1, fetcher });
+    expect(await older).toBeInstanceOf(Error);
+    expect(await titles(id)).toEqual(["B1", "B2", "B3"]);
+  });
+
+  it("an edit made elsewhere while it runs does not stop it, and stays pending", async () => {
+    const id = await synced(library([film(1, "A")]));
+    let done = {};
+    await importBytes(amc(three("B")), {
+      reimportInto: id, chunkSize: 1, onCommitted: (s: object) => { done = s; },
+      fetcher: before("/api/import/movies", 2, () => api(`/api/catalog/${id}/movies`, "POST", { original_title: "mine" })),
+    });
+    expect((await state(id, done)).status).toBe(200);
+    expect((await titles(id)).sort()).toEqual(["B1", "B2", "B3", "mine"]);
+    expect(deriveStatus(await listed(id))).toEqual({ kind: "not-synced", pending: 1 });
+  });
+
+  it.each(["/api/import/custom-field-defs", "/api/import/movies"])(
+    "a %s request resent after a lost reply duplicates nothing", async (path) => {
+      const id = await synced(library([film(1, "A")]));
+      const lost: AuthedFetch = async (p, ...rest) => {
+        if (p.startsWith(path)) await send(p, ...rest);
+        return send(p, ...rest);
+      };
+      await importBytes(amc(three("B")), { reimportInto: id, fetcher: lost }).catch(() => {});
+      expect(new Set(await titles(id)).size).toBe((await titles(id)).length);
+    });
+
+  it("still works for a client that sends no token", async () => {
+    const id = await synced(library([film(1, "A")]));
+    const next = amc(three("B"));
+    const fetcher: AuthedFetch = (p, init = {}, ...rest) => {
+      const body = typeof init.body === "string" ? init.body.replace(/,"reimport":\d+/, "") : init.body;
+      return send(p.replace(/&reimport=\d+/, ""), { ...init, body }, ...rest);
+    };
+    await importBytes(next, { reimportInto: id, fetcher });
+    expect(await exported(id)).toEqual(next);
+    expect((await state(id, { synced_rev: (await listed(id)).content_rev })).status).toBe(200);
+    expect(deriveStatus(await listed(id)).kind).toBe("synced");
+  });
+
+  it("rejects a junk token instead of ignoring it", async () => {
+    const id = await synced(library([film(1, "A")]));
+    const post = (path: string, body: object) => send(path, { method: "POST", body: JSON.stringify(body) });
+    expect((await post(`/api/import/movies?catalogId=${id}&reimport=x`, { movies: [] })).status).toBe(400);
+    expect((await post("/api/import/custom-field-defs", { catalogId: id, reimport: "x" })).status).toBe(400);
+    expect((await state(id, { synced_rev: 99, reimport: "x" })).status).toBe(400);
+  });
+
+  it("leaves the library alone when the new file is damaged", async () => {
+    const source = library([film(1, "A")]);
+    const id = await synced(source);
+    await expect(importBytes(amc(source).slice(0, -3), { reimportInto: id })).rejects.toThrow(/damaged/);
+    expect(await exported(id)).toEqual(amc(source));
+    expect(deriveStatus(await listed(id)).kind).toBe("synced");
+  });
+});
+
+it("an edit and its revision are stored together or not at all", async () => {
+  const extra = {
+    checked: false, tag: "", title: "x", category: "", url: "", description: "",
+    comments: "", createdBy: "", picture: pic(1),
+  };
+  const source = amc(library([film(1, "A", { picture: pic(7), extras: [extra] })]));
+  const id = await importBytes(source);
+  const movie = `/api/movies/${(await movies(id))[0].id}`;
+  const legacy = `${T}/${id}/old.jpg`; // posters of a failed delete must survive too
+  store.set(legacy, new Uint8Array([7]));
+  await api(movie, "PUT", { poster_key: legacy });
+  sql.exec("CREATE TRIGGER no_bump BEFORE UPDATE OF content_rev ON catalogs BEGIN SELECT RAISE(ABORT, 'x'); END");
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  const edit = async (path: string, method: string, body?: object) =>
+    (await send(path, { method, body: body && JSON.stringify(body) } as RequestInit)).status;
+  expect(await edit(`/api/catalog/${id}/movies`, "POST", {})).toBe(500);
+  expect(await edit(movie, "PUT", { original_title: "B", extras: [{ title: "y" }] })).toBe(500);
+  expect(await edit(movie, "DELETE")).toBe(500);
+  log.mockRestore();
+  expect(await exported(id)).toEqual(source);
+  sql.exec("DROP TRIGGER no_bump");
+  const { content_rev } = await listed(id);
+  expect(await api(movie, "PUT", { original_title: "B", extras: [{ title: "y" }, { title: "z" }] }))
+    .toMatchObject({ original_title: "B", extras: [{ title: "y" }, { title: "z" }], content_rev: content_rev + 1 });
+  expect(await api(movie, "DELETE")).toEqual({ content_rev: content_rev + 2 });
+  expect(store.has(legacy)).toBe(false);
+});
+
+it("a remote check moves the stored fingerprint only on a match", async () => {
+  const id = await importBytes(amc(library([film(1, "A")])), { sourceRef: "drive:f:x.amc" });
+  await api(`/api/catalog/${id}/sync-state`, "POST", {
+    synced_rev: 1, content_hash: "h", remote_fingerprint: "OLD", remote_size: 5,
+  });
+  const check = async (state: string) => {
+    await api("/api/catalogs/remote-state", "POST", {
+      states: [{ id, state, remote_fingerprint: "NEW", remote_size: 6 }],
+    });
+    const c = await listed(id);
+    return [c.remote_state, c.remote_fingerprint, c.remote_size];
+  };
+  expect(await check("differs")).toEqual(["differs", "OLD", 5]);
+  expect(await check("missing")).toEqual(["missing", "OLD", 5]);
+  expect(await check("match")).toEqual(["match", "NEW", 6]);
+});
+
+it("caps a new film's number at what the file can hold", async () => {
+  const id = await importBytes(amc(library([film(MAX_INT32, "A")])));
+  expect((await api(`/api/catalog/${id}/movies`, "POST", {})).number).toBe(MAX_INT32);
+});
+
+it.each(["a.b.!", "a.b.c", "!.!.!", "", "a.b"])("answers 401, not 500, to the token %j", async (bad) => {
+  token = bad;
+  expect((await send("/api/catalogs")).status).toBe(401);
+});
+
+it.each(["{oops", "null", "1"])("answers 401 to a signed token whose payload is %j", async (payload) => {
+  const b64 = (b: string) => btoa(b).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const data = `${b64("{}")}.${b64(payload)}`;
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode("s3cret"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+  );
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(data)));
+  token = `${data}.${b64(String.fromCharCode(...sig))}`;
+  expect((await send("/api/catalogs")).status).toBe(401);
+});
+
+it("migration 0006 drops a baseline that an old check moved onto a changed file", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync("schema.sql", "utf8"));
+  const files = readdirSync("migrations").sort();
+  const run = (fs: string[]) => fs.forEach((f) => db.exec(readFileSync(`migrations/${f}`, "utf8")));
+  run(files.filter((f) => f < "0006"));
+  db.exec(`INSERT INTO users VALUES ('u','a','a','x',0);
+    INSERT INTO catalogs (id, tenant_id, version, name, created_at, updated_at, remote_state, remote_fingerprint)
+    VALUES ('moved','u',42,'a',0,0,'differs','new'), ('ok','u',42,'b',0,0,'match','fp')`);
+  run(files.filter((f) => f >= "0006"));
+  expect(db.prepare("SELECT id, remote_fingerprint AS f FROM catalogs ORDER BY id").all().map((r) => ({ ...r })))
+    .toEqual([{ id: "moved", f: null }, { id: "ok", f: "fp" }]);
+});

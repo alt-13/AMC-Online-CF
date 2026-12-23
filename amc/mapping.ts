@@ -15,7 +15,11 @@ export interface CatalogRow {
   id: string;
   tenant_id: string;
   version: number;
+  /** The name stored in the .amc (often empty) — what an export writes back. */
   name: string;
+  /** Source filename, shown while `name` is empty; never exported. The Worker's
+   *  list/info responses already fold it into `name`. */
+  display_name?: string;
   mail: string;
   site: string;
   description: string;
@@ -325,7 +329,7 @@ export async function catalogToRows(
 export interface ExportSources {
   catalog: CatalogRow;
   customFieldDefs: CustomFieldDefRow[]; // ORDER BY ordinal
-  movies: MovieRow[]; // ORDER BY number
+  movies: MovieRow[]; // in on-disk order, which the file keeps as is
   extrasByMovie: Map<string, ImportResult["extras"]>; // movie_id -> extras (ORDER BY ordinal)
   /** Fetch poster bytes previously stored under `putPoster`. */
   getPoster: (key: string) => Promise<Uint8Array>;
@@ -360,7 +364,7 @@ export async function rowsToCatalog(src: ExportSources): Promise<AMCCatalog> {
     }));
 
   const movies: AMCMovie[] = [];
-  for (const row of [...src.movies].sort((a, z) => a.number - z.number)) {
+  for (const row of src.movies) {
     const custom: Record<string, string> = JSON.parse(row.custom_values || "{}");
     const picData = row.poster_key ? await src.getPoster(row.poster_key) : new Uint8Array(0);
 

@@ -4,7 +4,10 @@
 // download of a large catalog — so a phone can end up re-downloading a 166 MB
 // file several times before an import survives. Caching the fully-downloaded
 // bytes keyed by the cloud source lets a resumed/retried pull skip the download
-// entirely. Entries are cleared once the import succeeds and pruned by age.
+// entirely. The remote file's identity is stored alongside, and the caller decides
+// whether it still is that file. Entries are cleared once the import succeeds and pruned by age.
+
+import type { RemoteStat } from "./connector";
 
 const DB_NAME = "amc-cache";
 const STORE = "amc";
@@ -13,6 +16,9 @@ const TTL_MS = 24 * 60 * 60 * 1000; // drop anything older than a day
 interface Entry {
   key: string;
   bytes: ArrayBuffer;
+  /** the remote file these bytes were read from; absent on entries written
+   *  before it was recorded, which therefore never count as fresh */
+  stat?: RemoteStat;
   cachedAt: number;
 }
 
@@ -37,9 +43,12 @@ function tx<T>(db: IDBDatabase, mode: IDBTransactionMode, fn: (s: IDBObjectStore
   });
 }
 
-/** Cached bytes for `key`, or null if absent/expired. All errors → null (the
+/** Cached bytes for `key`, or null if absent/expired or not `isFresh`. All errors → null (the
  *  cache is an optimisation; a miss just means we download). */
-export async function getCachedAmc(key: string): Promise<Uint8Array | null> {
+export async function getCachedAmc(
+  key: string,
+  isFresh: (stat: RemoteStat) => boolean,
+): Promise<Uint8Array | null> {
   try {
     const db = await open();
     try {
@@ -49,6 +58,7 @@ export async function getCachedAmc(key: string): Promise<Uint8Array | null> {
         void dropCachedAmc(key);
         return null;
       }
+      if (!entry.stat || !isFresh(entry.stat)) return null;
       return new Uint8Array(entry.bytes);
     } finally {
       db.close();
@@ -60,14 +70,16 @@ export async function getCachedAmc(key: string): Promise<Uint8Array | null> {
 
 /** Store bytes under `key`. Best-effort — a quota failure on a full phone must
  *  not break the import, so errors are swallowed. */
-export async function putCachedAmc(key: string, bytes: Uint8Array): Promise<void> {
+export async function putCachedAmc(key: string, bytes: Uint8Array, from: RemoteStat): Promise<void> {
   try {
     const db = await open();
     try {
       // Copy into a standalone ArrayBuffer (the source may be a subarray view).
       const copy = bytes.slice().buffer;
+      // Picked apart: `from` may be a CloudAmcFile, whose node cannot be cloned.
+      const stat = { fingerprint: from.fingerprint, size: from.size };
       await tx(db, "readwrite", (s) =>
-        s.put({ key, bytes: copy, cachedAt: Date.now() } satisfies Entry));
+        s.put({ key, bytes: copy, stat, cachedAt: Date.now() } satisfies Entry));
     } finally {
       db.close();
     }

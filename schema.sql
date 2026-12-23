@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS catalogs (
   -- migrations/*.sql and are applied with `wrangler d1 migrations apply` (see
   -- setup.sh / the deploy step). Keeping the column out of the baseline avoids a
   -- "duplicate column" collision when migrations run on a freshly-created DB.
+  -- Likewise `display_name` (migrations/0006_display_name.sql).
   -- Stable origin key for cloud pulls (e.g. "mega:<folder>:<file>.amc"). NULL for
   -- direct file uploads. Lets re-pulling the same .amc replace its catalog instead
   -- of piling up duplicates.
@@ -130,7 +131,7 @@ CREATE TABLE IF NOT EXISTS movies (
   -- NOTE: no UNIQUE on (catalog_id, number). AMC does NOT enforce unique movie
   -- numbers, so real catalogs contain duplicates (and 0s) — a unique constraint
   -- would reject those imports. new in-app movies still get a fresh number via
-  -- nextMovieNumber() (MAX+1); the index below just keeps export's ORDER BY fast.
+  -- nextMovieNumber() (MAX+1); the index below just keeps that MAX fast.
 );
 CREATE INDEX IF NOT EXISTS idx_movies_catalog ON movies (catalog_id);
 -- Rebuilt as an expression index by migrations/0004_drop_sort_title.sql.

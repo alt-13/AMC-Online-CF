@@ -88,6 +88,24 @@ interface TokenSet {
   refresh: string;
 }
 
+/** Errors by which a token endpoint says the grant itself is no longer good, so
+ *  only a new sign-in helps. All three providers send invalid_grant for a
+ *  revoked or expired refresh token; the others are Microsoft's. */
+const GRANT_REJECTED = new Set([
+  "invalid_grant",
+  "interaction_required",
+  "consent_required",
+  "login_required",
+]);
+
+/** The token endpoint's reply was an error; `code` is its OAuth `error` value. */
+class TokenError extends Error {
+  constructor(message: string, readonly code: string) {
+    super(message);
+    this.name = "TokenError";
+  }
+}
+
 /** One POST to /token, whatever the grant. */
 async function tokenRequest(o: PkceOptions, grant: Record<string, string>): Promise<TokenSet> {
   const res = await fetch(o.tokenUrl, {
@@ -106,8 +124,9 @@ async function tokenRequest(o: PkceOptions, grant: Record<string, string>): Prom
     error?: string;
   };
   if (!res.ok || !body.access_token) {
-    throw new Error(
+    throw new TokenError(
       body.error_description || body.error || `${o.label} sign-in failed (${res.status})`,
+      body.error ?? "",
     );
   }
   return { access: body.access_token, refresh: body.refresh_token ?? "" };
@@ -171,26 +190,33 @@ export async function oauthConnect(
     }
     return t.access;
   };
+  async function renew(): Promise<string> {
+    if (creds.refreshToken) {
+      try {
+        return (s.token = keep(
+          await tokenRequest(o, {
+            grant_type: "refresh_token",
+            refresh_token: creds.refreshToken,
+          }),
+        ));
+      } catch (e) {
+        // Offline, a 5xx, a throttle: the token is still good, so a later call
+        // can renew silently.
+        if (!(e instanceof TokenError && GRANT_REJECTED.has(e.code))) throw e;
+        // Revoked or expired. Drop it and ask the user — in the background
+        // there is no gesture, so this throws and cloud.ts keeps the cached
+        // verdict (SYNC.md).
+        creds.refreshToken = "";
+      }
+    }
+    return (s.token = keep(await pkceToken(o)));
+  }
+  let pending: Promise<string> | null = null;
   const s: OAuthSession = {
     token: "",
-    async request() {
-      if (creds.refreshToken) {
-        try {
-          return (s.token = keep(
-            await tokenRequest(o, {
-              grant_type: "refresh_token",
-              refresh_token: creds.refreshToken,
-            }),
-          ));
-        } catch {
-          // Revoked, expired, or offline. Drop it and ask the user — in the
-          // background there is no gesture, so this throws and cloud.ts keeps
-          // the cached verdict (SYNC.md).
-          creds.refreshToken = "";
-        }
-      }
-      return (s.token = keep(await pkceToken(o)));
-    },
+    // Shared while running: operations on one session can hit a 401 together, and
+    // a single-use refresh token cannot be spent twice.
+    request: () => (pending ??= renew().finally(() => { pending = null; })),
   };
   await s.request();
   return s;

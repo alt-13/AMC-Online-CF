@@ -9,9 +9,10 @@
 // this module knows about a provider is its name.
 //
 // Connections are EPHEMERAL: opened only for a transfer. Import connects, lists,
-// pulls, then auto-disconnects. Export opens exactly one connection — to the
-// catalog's own origin (its source_ref) — pushes, and disconnects. Only ONE live
-// session ever exists at a time (cloudSession), keyed by the provider in use.
+// pulls, then auto-disconnects. Export opens a connection to the catalog's own
+// origin (its source_ref), pushes, and lets go of it. At most one live session
+// exists PER PROVIDER (`live`), shared by whoever needs it at the time — the
+// panel (cloudSession) and any running operation — and dropped by the last one.
 //
 // The provider session lives ONLY in this browser tab's memory. We never persist
 // the credential to the Worker except, if the user opts in, ENCRYPTED at rest
@@ -20,17 +21,16 @@
 import { reactive } from "vue";
 import { importAmcFile, session, cloud, cf, type CatalogRow } from "./api";
 import { buildAmcFile } from "../browser/export";
-import type { ImportPhase } from "../browser/import";
+import type { ImportOptions, ImportPhase } from "../browser/import";
 import { getCachedAmc, putCachedAmc, dropCachedAmc } from "./amccache";
-import { parseSourceRef, pickActiveProvider } from "./cloudref";
-import { connectorFor, providerLabel, type CloudAmcFile, type CloudCredentials } from "./connector";
+import { parseSourceRef, pickActiveProvider, targetPath } from "./cloudref";
+import {
+  connectorFor, providerLabel, type ByteProgress, type CloudAmcFile, type CloudCredentials,
+} from "./connector";
 import type { TransferState } from "./syncstatus";
 import { canSkipUpload, deriveStatus } from "./syncstatus";
 import { sha256Hex } from "../amc/posterkey";
 import { withWakeLock } from "./wakelock";
-
-/** The one live provider session, opaque to this module (see connector.ts). */
-let storage: unknown = null;
 
 /** Thrown by syncCatalogToOrigin when the origin provider needs a login first. */
 export class CloudLoginRequiredError extends Error {
@@ -69,9 +69,16 @@ export const cloudSettings = reactive({
  */
 export const transfers = reactive<Record<string, TransferState>>({});
 
+/** Transfers ever started per catalog, so a remote check can tell that one ran
+ *  while it was looking and its verdict is about the past. */
+const transferCount = new Map<string, number>();
+
 /** Mark a catalog as transferring and return a progress reporter + a finisher. */
-export function beginTransfer(catalogId: string, phase: string) {
-  transfers[catalogId] = { phase, done: 0, total: 0 };
+export function beginTransfer(catalogId: string, phase: string, replacing = false) {
+  // A push reading rows that a re-import is replacing would upload half a library.
+  if (transfers[catalogId]) throw new Error("A transfer for this library is already running");
+  transferCount.set(catalogId, (transferCount.get(catalogId) ?? 0) + 1);
+  transfers[catalogId] = { phase, done: 0, total: 0, replacing };
   return {
     progress(done: number, total: number, nextPhase = phase) {
       const t = transfers[catalogId];
@@ -92,20 +99,26 @@ function providerState(p: string): { path: string; hasCredential: boolean } {
   return (cloudSettings.providers[p] ??= { path: "", hasCredential: false });
 }
 
+let configLoad: Promise<void> | null = null;
+
 /** Load every provider row from the server and pick the active provider. Safe to
  *  call repeatedly; swallows errors so the UI still renders when unauthenticated. */
-export async function loadCloudConfig(): Promise<void> {
+export function loadCloudConfig(): Promise<void> {
+  return (configLoad ??= fetchCloudConfig().finally(() => { configLoad = null; }));
+}
+
+async function fetchCloudConfig(): Promise<void> {
   try {
     const rows = await cloud.get();
     const map: Record<string, { path: string; hasCredential: boolean }> = {};
     for (const r of rows) map[r.provider] = { path: r.path, hasCredential: r.hasCredential };
     cloudSettings.providers = map;
-    cloudSettings.active = pickActiveProvider(rows);
+    // A panel that is still connected keeps showing the provider it is on.
+    cloudSettings.active = cloudSession.connected ? cloudSession.provider : pickActiveProvider(rows);
     providerState(cloudSettings.active); // ensure an entry exists for the form
+    cloudSettings.loaded = true;
   } catch {
     /* not authenticated yet / offline — leave defaults */
-  } finally {
-    cloudSettings.loaded = true;
   }
 }
 
@@ -127,6 +140,121 @@ async function saveCredential(provider: string, creds: CloudCredentials): Promis
   cloudSettings.providers[provider] = { path: c.path, hasCredential: c.hasCredential };
 }
 
+/** How often each provider's credential was forgotten: a session opened before
+ *  that must not write its renewed token back. */
+const forgets = new Map<string, number>();
+
+/** Credential write-backs still in flight, per provider. */
+const saving = new Map<string, Promise<void>>();
+
+/** onCredentials for a login whose credential is stored. A renewed one belongs
+ *  there too: Microsoft's refresh token is single-use, and the next login needs
+ *  its replacement — so storedLogin waits for these before reading. */
+function keepCredential(provider: string): (creds: CloudCredentials) => void {
+  const issued = forgets.get(provider);
+  return (creds) => {
+    const save = async () => {
+      if (forgets.get(provider) === issued) await saveCredential(provider, creds);
+    };
+    const before = saving.get(provider) ?? Promise.resolve();
+    saving.set(provider, before.then(save).catch(() => {}));
+  };
+}
+
+/** Log in from the stored (encrypted) credential. */
+async function storedLogin(provider: string): Promise<{ session: unknown; email: string }> {
+  try {
+    await saving.get(provider);
+    const { credential } = await cloud.connect(provider);
+    return await connectorFor(provider).login(
+      JSON.parse(credential) as CloudCredentials,
+      keepCredential(provider),
+    );
+  } catch {
+    throw new CloudLoginRequiredError(provider);
+  }
+}
+
+/** Live provider sessions, opaque to this module (see connector.ts). Shared
+ *  rather than one per operation, because two logins from the same stored
+ *  credential would each spend its single-use refresh token. */
+interface Live {
+  login: Promise<{ session: unknown; email: string }>;
+  users: number;
+}
+const live = new Map<string, Live>();
+
+/** One user's hold on a live session. `close` it exactly once; the session
+ *  itself is dropped when nobody holds it any more. */
+interface Connection {
+  provider: string;
+  session: unknown;
+  email: string;
+  close(): void;
+}
+
+/** The session with its view of the remote brought up to date. */
+async function refreshed(provider: string, s: unknown): Promise<unknown> {
+  return (await connectorFor(provider).refresh?.(s)) ?? s;
+}
+
+/** Join the provider's live session, or log in from the stored credential;
+ *  throws CloudLoginRequiredError if that is not possible. */
+async function openSession(provider: string, retried = false): Promise<Connection> {
+  const entry = live.get(provider) ?? { login: storedLogin(provider), users: 0 };
+  live.set(provider, entry);
+  const first = entry.users++ === 0; // its login is brand new, here or from connect()
+  const close = () => {
+    if (--entry.users === 0 && live.get(provider) === entry) live.delete(provider);
+  };
+  let joined: { session: unknown; email: string };
+  try {
+    joined = await entry.login;
+  } catch (e) {
+    close();
+    throw e;
+  }
+  if (first) return { provider, ...joined, close };
+  try {
+    return { provider, email: joined.email, session: await refreshed(provider, joined.session), close };
+  } catch (e) {
+    // Probably revoked. The panel can hold it for hours, so without a new login
+    // every operation would keep failing on it.
+    if (!retried && live.get(provider) === entry) live.delete(provider);
+    close();
+    if (retried) throw e;
+    try {
+      return await openSession(provider, true);
+    } catch {
+      // No better session to be had, and it may have been a blip: whoever still
+      // holds this one can keep sharing it.
+      if (entry.users > 0 && !live.has(provider)) live.set(provider, entry);
+      throw e;
+    }
+  }
+}
+
+/** The CloudSync panel's hold, mirrored in cloudSession for the UI. */
+let panel: Connection | null = null;
+/** Bumped whenever the panel is pointed elsewhere, so a slow login that was
+ *  overtaken by another choice does not take the panel back. */
+let panelTurn = 0;
+
+async function connectPanel(provider: string): Promise<boolean> {
+  const turn = ++panelTurn;
+  const conn = await openSession(provider);
+  if (turn !== panelTurn) {
+    conn.close();
+    return false;
+  }
+  panel?.close();
+  panel = conn;
+  cloudSession.connected = true;
+  cloudSession.provider = provider;
+  cloudSession.email = conn.email;
+  return true;
+}
+
 /** Log in to `provider` and hold the session for this tab. If `remember`, send
  *  the credential to be encrypted-at-rest for future auto-reconnect. */
 export async function connect(
@@ -134,18 +262,18 @@ export async function connect(
   creds: CloudCredentials,
   remember = false,
 ): Promise<void> {
+  const turn = panelTurn;
   // With `remember`, the connector may hand back a refreshed credential mid-way
   // (an OAuth refresh token) — persist each one it reports, then once more at
   // the end so a provider that reports nothing still gets its row.
-  const s = await connectorFor(provider).login(
-    creds,
-    remember ? (c) => void saveCredential(provider, c).catch(() => {}) : undefined,
-  );
-  storage = s.session;
-  cloudSession.connected = true;
-  cloudSession.provider = provider;
-  cloudSession.email = s.email;
+  const s = await connectorFor(provider).login(creds, remember ? keepCredential(provider) : undefined);
+  if (turn === panelTurn) {
+    // Joinable only now: a background check must not wait on a sign-in popup.
+    live.set(provider, { login: Promise.resolve(s), users: 0 });
+    await connectPanel(provider);
+  }
   if (remember) {
+    await saving.get(provider);
     const c = await cloud.save({
       provider,
       path: providerState(provider).path,
@@ -158,18 +286,7 @@ export async function connect(
 /** Reconnect `provider` from its stored (encrypted) credential. False if none. */
 export async function autoConnect(provider: string): Promise<boolean> {
   try {
-    const { credential } = await cloud.connect(provider);
-    const creds = JSON.parse(credential) as CloudCredentials;
-    // A credential is stored, so a renewed one belongs there too — Microsoft's
-    // refresh token is single-use, and the next reconnect needs its replacement.
-    const s = await connectorFor(provider).login(creds, (c) =>
-      void saveCredential(provider, c).catch(() => {}),
-    );
-    storage = s.session;
-    cloudSession.connected = true;
-    cloudSession.provider = provider;
-    cloudSession.email = s.email;
-    return true;
+    return await connectPanel(provider);
   } catch {
     return false;
   }
@@ -177,13 +294,18 @@ export async function autoConnect(provider: string): Promise<boolean> {
 
 /** Forget one provider's stored credential (clears it server-side). */
 export async function forgetCredential(provider: string): Promise<void> {
+  forgets.set(provider, (forgets.get(provider) ?? 0) + 1);
+  await saving.get(provider); // one already on its way would land after the clear
   await cloud.save({ provider, credential: null });
   providerState(provider).hasCredential = false;
 }
 
-/** Drop the in-memory session (keeps any stored credential). */
+/** Disconnect the panel (keeps any stored credential). A running transfer keeps
+ *  its own hold on the session. */
 export function disconnect(): void {
-  storage = null;
+  panelTurn++;
+  panel?.close();
+  panel = null;
   cloudSession.connected = false;
   cloudSession.provider = "";
   cloudSession.email = "";
@@ -211,54 +333,154 @@ export function listAmc(
   path = providerState(cloudSettings.active).path,
   deep = false,
 ): Promise<CloudAmcFile[]> {
-  if (!storage) throw new Error("Not connected");
-  return connectorFor(cloudSession.provider).listAmc(storage, path, deep);
+  if (!panel) throw new Error("Not connected");
+  return connectorFor(panel.provider).listAmc(panel.session, path, deep);
+}
+
+async function linkedTo(sourceRef: string | null): Promise<CatalogRow[]> {
+  return sourceRef ? (await cf.listCatalogs()).filter((c) => c.source_ref === sourceRef) : [];
+}
+
+/** The libraries importing `file` would replace, for the user to agree to and
+ *  then pass to pull. Asks the server: a list in memory may predate edits. */
+export async function linkedLibraries(file: CloudAmcFile): Promise<CatalogRow[]> {
+  if (!panel) throw new Error("Not connected");
+  return linkedTo(connectorFor(panel.provider).sourceRefOf(file));
+}
+
+// Must also hold for a resent first reimport-begin: its lost reply dropped the films.
+const EDITED_MEANWHILE =
+  "This library changed before the import could replace its films, so the import was stopped. Please check the library and try again.";
+
+/**
+ * The remote file as it is NOW, plus its bytes — from the cache only when those
+ * were downloaded at this very content. The fingerprint returned is what gets
+ * recorded as the sync baseline, so it has to describe these bytes.
+ */
+async function fetchRemote(
+  conn: Connection,
+  sourceRef: string,
+  onProgress?: ByteProgress,
+): Promise<{ file: CloudAmcFile; bytes: Uint8Array }> {
+  const connector = connectorFor(conn.provider);
+  const { locator } = parseSourceRef(sourceRef);
+  const file = await connector.resolveLocator(conn.session, locator);
+  if (!file) throw new Error("the cloud file this library came from no longer exists");
+
+  const cached = await getCachedAmc(sourceRef, (stat) => connector.sameContent(stat, file));
+  if (cached) {
+    onProgress?.(cached.length, cached.length);
+    return { file, bytes: cached };
+  }
+
+  const bytes = await connector.download(conn.session, file, onProgress);
+  if (file.size && bytes.byteLength !== file.size) {
+    throw new Error("the download does not match the cloud file's size — please try again");
+  }
+  await putCachedAmc(sourceRef, bytes, file);
+  const after = await connector.resolveLocator(conn.session, locator);
+  if (after?.fingerprint && file.fingerprint && !connector.sameContent(after, file)) {
+    await dropCachedAmc(sourceRef);
+    throw new Error("the cloud file changed while it was being downloaded — please try again");
+  }
+  return { file, bytes };
+}
+
+/** importAmcFile, dropping the cached download if it turns out not to parse:
+ *  otherwise every retry would be served the same broken bytes. */
+async function importBytes(
+  bytes: Uint8Array,
+  sourceRef: string | null,
+  opts: Pick<ImportOptions, "reimportInto" | "agreedRev" | "onCommitted"> & {
+    fallbackName: string;
+    onProgress?: PullProgress;
+  },
+): Promise<string> {
+  let parsed = false; // any phase after "reading" means the parser got through
+  try {
+    return await importAmcFile(new Blob([bytes as BlobPart], { type: "application/octet-stream" }), {
+      ...session(),
+      ...opts,
+      sourceRef,
+      onProgress: (done, total, phase) => {
+        if (phase !== "reading") parsed = true;
+        opts.onProgress?.(done, total, phase);
+      },
+    });
+  } catch (e) {
+    if (sourceRef && !parsed) await dropCachedAmc(sourceRef);
+    throw e;
+  }
 }
 
 /** Download an `.amc` and import it into D1+R2, then auto-disconnect. Returns the
- *  new catalog id. Mirrors the local-upload path (cache-then-import). */
-export async function pull(file: CloudAmcFile, onProgress?: PullProgress): Promise<string> {
-  if (!storage) throw new Error("Not connected");
-  const connector = connectorFor(cloudSession.provider);
-  const sourceRef = connector.sourceRefOf(file);
+ *  new catalog id. Mirrors the local-upload path (cache-then-import).
+ *
+ *  `replaces` is what linkedLibraries returned: the import deletes these, so they
+ *  are locked from the first moment and must still be at the revision the user
+ *  agreed to when the download is in. */
+export async function pull(
+  listed: CloudAmcFile,
+  replaces: CatalogRow[],
+  onProgress?: PullProgress,
+): Promise<string> {
+  const mine = panel;
+  if (!mine) throw new Error("Not connected");
+  const connector = connectorFor(mine.provider);
+  const sourceRef = connector.sourceRefOf(listed);
+  const locks: Array<ReturnType<typeof beginTransfer>> = [];
+  const report: PullProgress = (done, total, phase) => {
+    for (const l of locks) l.progress(done, total, phase);
+    onProgress?.(done, total, phase);
+  };
+  const onBytes: ByteProgress = (loaded, total) => report(loaded, total, "download");
 
-  let bytes = sourceRef ? await getCachedAmc(sourceRef) : null;
-  if (bytes) {
-    onProgress?.(bytes.length, bytes.length, "download");
-  } else {
-    bytes = await connector.download(storage, file, (loaded, total) => onProgress?.(loaded, total, "download"));
-    if (sourceRef) await putCachedAmc(sourceRef, bytes);
-  }
+  let conn: Connection | null = null;
+  try {
+    for (const c of replaces) locks.push(beginTransfer(c.id, "download", true));
+    conn = await openSession(mine.provider);
+    const { file, bytes } = sourceRef
+      ? await fetchRemote(conn, sourceRef, onBytes)
+      : { file: listed, bytes: await connector.download(conn.session, listed, onBytes) };
 
-  const blob = new Blob([bytes as BlobPart], { type: "application/octet-stream" });
-  const id = await importAmcFile(blob, {
-    ...session(),
-    onProgress,
-    sourceRef,
-    fallbackName: file.name.replace(/\.amc$/i, ""),
-  });
-
-  // Record the bookkeeping now, or a freshly imported catalog sits at "unknown"
-  // despite provably matching the file it came from. The bytes are in hand, so
-  // the content hash is free — which makes an immediately-following Sync a
-  // no-op via the skip-if-unchanged path.
-  if (sourceRef) {
-    try {
-      const meta = await cf.catalogInfo(id);
-      await cf.setSyncState(id, {
-        synced_rev: meta.content_rev,
-        content_hash: await sha256Hex(bytes),
-        remote_fingerprint: file.fingerprint,
-        remote_size: file.size || bytes.byteLength,
-      });
-    } catch {
-      /* the catalog just reads "unknown" until the next check */
+    const agreed = new Map(replaces.map((c) => [c.id, c.content_rev]));
+    if ((await linkedTo(sourceRef)).some((c) => agreed.get(c.id) !== c.content_rev)) {
+      throw new Error(EDITED_MEANWHILE);
     }
-  }
 
-  if (sourceRef) await dropCachedAmc(sourceRef);
-  disconnect(); // ephemeral: nothing needs to stay connected after an import
-  return id;
+    let committed: { synced_rev: number; reimport?: number } = { synced_rev: 0 };
+    const id = await importBytes(bytes, sourceRef, {
+      onProgress: report,
+      onCommitted: (s) => { committed = s; },
+      fallbackName: file.name.replace(/\.amc$/i, ""),
+    });
+
+    // Record the bookkeeping now, or a freshly imported catalog sits at "unknown"
+    // despite provably matching the file it came from. The bytes are in hand, so
+    // the content hash is free — which makes an immediately-following Sync a
+    // no-op via the skip-if-unchanged path.
+    if (sourceRef) {
+      try {
+        await cf.setSyncState(id, {
+          ...committed,
+          content_hash: await sha256Hex(bytes),
+          remote_fingerprint: file.fingerprint,
+          remote_size: file.size || bytes.byteLength,
+        });
+      } catch {
+        /* the catalog just reads "unknown" until the next check */
+      }
+      await dropCachedAmc(sourceRef);
+    }
+
+    // Ephemeral: nothing needs to stay connected after an import — unless the
+    // user has pointed the panel elsewhere in the meantime.
+    if (panel === mine) disconnect();
+    return id;
+  } finally {
+    for (const l of locks) l.end();
+    conn?.close();
+  }
 }
 
 /** Download a catalog's origin `.amc` and return its bytes, caching them so a
@@ -269,22 +491,11 @@ export async function downloadOriginBytes(
   onProgress?: (loaded: number, total: number) => void,
 ): Promise<Uint8Array> {
   if (!catalog.source_ref) throw new Error("catalog has no cloud origin");
-  const { provider, locator } = parseSourceRef(catalog.source_ref);
-  const cached = await getCachedAmc(catalog.source_ref);
-  if (cached) {
-    onProgress?.(cached.length, cached.length);
-    return cached;
-  }
-  const connector = connectorFor(provider);
-  await ensureConnected(provider);
+  const conn = await openSession(parseSourceRef(catalog.source_ref).provider);
   try {
-    const file = await connector.resolveLocator(storage, locator);
-    if (!file) throw new Error("the cloud file this library came from no longer exists");
-    const bytes = await connector.download(storage, file, onProgress);
-    await putCachedAmc(catalog.source_ref, bytes);
-    return bytes;
+    return (await fetchRemote(conn, catalog.source_ref, onProgress)).bytes;
   } finally {
-    disconnect();
+    conn.close();
   }
 }
 
@@ -297,55 +508,57 @@ export async function downloadOriginBytes(
  * heuristic that fails on exactly the edits people make (renames, renumbers).
  * Posters are what dedup saves, and content addressing makes that exact.
  *
- * `cachedBytes` lets the conflict dialog's "Compare with remote" download feed
- * straight into the re-import at no extra cost.
+ * A preceding "Compare with remote" download is reused through the cache.
+ *
+ * With `agreedRev`, the content_rev the user confirmed discarding, a library
+ * edited since is left alone: checked here before the upload, and again by the
+ * Worker in the transaction that drops the rows.
  */
 export async function reimportFromOrigin(
   catalog: CatalogRow,
   onProgress?: PullProgress,
-  cachedBytes?: Uint8Array,
+  agreedRev?: number,
 ): Promise<void> {
   if (!catalog.source_ref) throw new Error("catalog has no cloud origin");
-  const { provider, locator } = parseSourceRef(catalog.source_ref);
-  const connector = connectorFor(provider);
-  await ensureConnected(provider);
+  const { provider } = parseSourceRef(catalog.source_ref);
 
-  const tx = beginTransfer(catalog.id, "download");
+  const tx = beginTransfer(catalog.id, "download", true);
+  let conn: Connection | null = null;
   try {
-    const file = await connector.resolveLocator(storage, locator);
-    if (!file) throw new Error("the cloud file this library came from no longer exists");
+    conn = await openSession(provider);
+    const { file, bytes } = await fetchRemote(conn, catalog.source_ref, (loaded, total) => {
+      tx.progress(loaded, total, "download");
+      onProgress?.(loaded, total, "download");
+    });
 
-    const bytes =
-      cachedBytes ??
-      (await connector.download(storage, file, (loaded, total) => {
-        tx.progress(loaded, total, "download");
-        onProgress?.(loaded, total, "download");
-      }));
+    if (agreedRev !== undefined && (await cf.catalogInfo(catalog.id)).content_rev !== agreedRev) {
+      throw new Error(EDITED_MEANWHILE);
+    }
 
-    await importAmcFile(new Blob([bytes as BlobPart]), {
-      ...session(),
+    let committed: { synced_rev: number; reimport?: number } = { synced_rev: 0 };
+    await importBytes(bytes, catalog.source_ref, {
       reimportInto: catalog.id,
-      sourceRef: catalog.source_ref,
+      agreedRev,
+      onCommitted: (s) => { committed = s; },
       fallbackName: file.name.replace(/\.amc$/i, ""),
       onProgress: (done, total, phase) => {
         tx.progress(done, total, phase);
         onProgress?.(done, total, phase);
       },
+    }).catch((e) => {
+      throw e?.status === 409 ? new Error(EDITED_MEANWHILE) : e;
     });
 
     // The DB now matches the file we just read, so record that rather than
     // leaving the catalog "changed externally".
-    const meta = await cf.catalogInfo(catalog.id);
     await cf.setSyncState(catalog.id, {
-      synced_rev: meta.content_rev,
+      ...committed,
       content_hash: await sha256Hex(bytes),
       remote_fingerprint: file.fingerprint,
       remote_size: file.size || bytes.byteLength,
     });
 
-    // Drop any cached compare-download: a later compare should re-read the
-    // real file, not a stale snapshot from before this resolve.
-    if (catalog.source_ref) await dropCachedAmc(catalog.source_ref);
+    await dropCachedAmc(catalog.source_ref);
 
     // A re-import is the moment orphans appear in bulk: posters the previous
     // contents referenced and the new ones do not. Best-effort, so it never
@@ -353,40 +566,48 @@ export async function reimportFromOrigin(
     void cf.gcPosters(catalog.id);
   } finally {
     tx.end();
-    disconnect();
+    conn?.close();
   }
 }
 
 // --- export (push direction) -----------------------------------------------
 
-/** Ensure a live session to `provider`: reuse the current one if it matches,
- *  else auto-connect; throw CloudLoginRequiredError if no credential is stored. */
-async function ensureConnected(provider: string): Promise<void> {
-  if (cloudSession.connected && cloudSession.provider === provider && storage) return;
-  disconnect();
-  if (!(await autoConnect(provider))) throw new CloudLoginRequiredError(provider);
-}
-
-/** Thrown when a push is refused because the remote moved. The caller opens the
- *  conflict dialog rather than overwriting anything. */
+/** Thrown when a push is refused because the remote moved, or because the library
+ *  is incomplete. The caller opens the conflict dialog rather than overwriting
+ *  anything. */
 export class RemoteMovedError extends Error {
-  constructor(public kind: "conflict" | "changed-externally") {
-    super(
-      kind === "conflict"
-        ? "This library and the cloud file have both changed - resolve before syncing"
-        : "The cloud file changed outside the app - re-import or resolve first",
-    );
+  constructor(public kind: "conflict" | "changed-externally" | "unfinished") {
+    super({
+      conflict: "This library and the cloud file have both changed - resolve before syncing",
+      "changed-externally": "The cloud file changed outside the app - re-import or resolve first",
+      unfinished: "A re-import of this library has not finished - nothing was uploaded",
+    }[kind]);
     this.name = "RemoteMovedError";
   }
 }
 
+/** Refuse to push over a remote already known to have moved, unless forced. A
+ *  library whose re-import is unfinished (content_hash '') is never pushed. */
+function refuseIfMoved(row: CatalogRow, force = false): void {
+  if (row.content_hash === "") throw new RemoteMovedError("unfinished");
+  if (force) return;
+  const { kind } = deriveStatus(row);
+  if (kind === "conflict" || kind === "changed-externally") throw new RemoteMovedError(kind);
+}
+
 /**
- * Push a catalog back to its cloud origin. The two properties that matter:
+ * Push a catalog back to its cloud origin. The properties that matter:
  *
  *  - `synced_rev` records the revision the BUNDLE was read at, never the
  *    current one. An edit made during a multi-minute upload must stay pending.
  *  - If the rebuilt bytes hash to the stored content_hash, nothing is uploaded.
  *    Covers a repeated Sync click and an edit-then-undo.
+ *  - The remote is looked up right before the upload and must still be the file
+ *    the stored baseline describes; the cached verdict may be hours old. No
+ *    baseline counts as moved, and a failed lookup fails the push. The rows
+ *    compared are the server's, since `catalog` may be stale.
+ *  - Not even `force` pushes a library that a re-import has left incomplete, or
+ *    replaced while it was being read.
  */
 export async function syncCatalogToOrigin(
   catalog: CatalogRow,
@@ -395,24 +616,21 @@ export async function syncCatalogToOrigin(
 ): Promise<{ uploaded: boolean }> {
   if (!catalog.source_ref) throw new Error("catalog has no cloud origin");
 
-  // Refuse rather than overwrite — UNLESS the user chose "Push mine" in the
-  // conflict dialog, which is the explicit click that makes it their decision.
-  if (!opts.force) {
-    const status = deriveStatus(catalog);
-    if (status.kind === "conflict" || status.kind === "changed-externally") {
-      throw new RemoteMovedError(status.kind);
-    }
-  }
-
   const { provider, locator } = parseSourceRef(catalog.source_ref);
   const connector = connectorFor(provider);
-  await ensureConnected(provider);
 
   const tx = beginTransfer(catalog.id, "building");
   // wakelock.ts exports exactly one thing: withWakeLock(fn), a wrapper. So the
   // whole push body runs inside it rather than acquiring/releasing a handle.
   return withWakeLock(async () => {
+    let conn: Connection | null = null;
     try {
+      // Refuse rather than overwrite — UNLESS the user chose "Push mine" in the
+      // conflict dialog, which is the explicit click that makes it their decision.
+      const before = await cf.catalogInfo(catalog.id);
+      refuseIfMoved(before, opts.force);
+
+      conn = await openSession(provider);
       const { bytes, contentRev } = await buildAmcFile(catalog.id, {
         ...session(),
         onProgress: (done, total, phase) => {
@@ -422,23 +640,45 @@ export async function syncCatalogToOrigin(
       });
 
       const hash = await sha256Hex(bytes);
-      let uploaded = false;
-      let fingerprint = catalog.remote_fingerprint ?? "";
+      const remote = await refreshed(provider, conn.session);
+      /** The remote's fingerprint if it already holds exactly these bytes. */
+      let unchanged: string | null = null;
 
-      if (canSkipUpload(catalog, hash)) {
+      const row = await cf.catalogInfo(catalog.id);
+      refuseIfMoved(row, opts.force);
+      // A re-import that ran start to finish during the build leaves no marker.
+      if (row.last_sync_at !== before.last_sync_at) {
+        throw new Error("This library was synced on another device meanwhile — nothing was uploaded. Please try again.");
+      }
+      if (!opts.force) {
+        const existing = await connector.resolveLocator(remote, locator);
+        const baseline = { fingerprint: row.remote_fingerprint ?? "", size: row.remote_size ?? 0 };
+        if (existing && !connector.sameContent(existing, baseline)) {
+          await cf.setRemoteStates([{ id: catalog.id, state: "differs" }]).catch(() => {});
+          throw new RemoteMovedError(
+            !baseline.fingerprint || row.content_rev > row.synced_rev ? "conflict" : "changed-externally",
+          );
+        }
+        if (existing && canSkipUpload(row, hash)) unchanged = existing.fingerprint;
+      }
+
+      let fingerprint: string;
+      if (unchanged !== null) {
         // Byte-identical to a remote we just confirmed is there. Skip the
         // upload; still advance synced_rev so the badge goes clean.
+        fingerprint = unchanged;
         tx.progress(1, 1, "unchanged");
         onProgress?.(1, 1, "unchanged");
       } else {
         tx.progress(0, bytes.byteLength, "uploading");
         onProgress?.(0, bytes.byteLength, "uploading");
-        const stat = await connector.pushToLocator(storage, locator, bytes, (up, total) => {
+        // shortcut: a remote change during the upload itself is overwritten, use
+        // each provider's If-Match/rev precondition if that ever happens.
+        const stat = await connector.pushToLocator(remote, locator, bytes, (up, total) => {
           tx.progress(up, total, "uploading");
           onProgress?.(up, total, "uploading");
         });
         fingerprint = stat.fingerprint;
-        uploaded = true;
       }
 
       await cf.setSyncState(catalog.id, {
@@ -448,40 +688,63 @@ export async function syncCatalogToOrigin(
         remote_size: bytes.byteLength,
       });
 
-      // A forced push is the conflict dialog's "Push mine" — drop any cached
-      // compare-download so a later compare re-reads the real file.
+      // A forced push is the conflict dialog's "Push mine" — its compare
+      // download is of a file that no longer exists.
       if (opts.force && catalog.source_ref) await dropCachedAmc(catalog.source_ref);
 
-      return { uploaded };
+      return { uploaded: unchanged === null };
     } finally {
       tx.end();
-      disconnect();
+      conn?.close();
     }
   });
 }
 
+/** The source_ref of the file already at exactly `path`, or null if the path is
+ *  free. A failed lookup throws: it does not mean "free". */
+export async function findPushTarget(provider: string, path: string): Promise<string | null> {
+  const conn = await openSession(provider);
+  try {
+    const connector = connectorFor(provider);
+    const [file] = await connector.listAmc(conn.session, path, false);
+    return file ? (connector.sourceRefOf(file) ?? "") : null;
+  } finally {
+    conn.close();
+  }
+}
+
 /** First push of a no-origin catalog: push to a chosen provider+path, write the
- *  resulting source_ref back to the catalog, and return it. Assumes a live
- *  session to `provider` already exists (the caller connected it). It is a
- *  first push, so the catalog should read `synced` afterwards. */
+ *  resulting source_ref back to the catalog, and return it. It is a first push,
+ *  so the catalog should read `synced` afterwards. An existing file at the target
+ *  is only replaced with `overwrite`, i.e. once the user has said so. */
 export async function pushAdoptingOrigin(
   catalog: CatalogRow,
   provider: string,
   path: string,
   onProgress?: PushProgress,
+  opts: { overwrite?: boolean } = {},
 ): Promise<string> {
-  await ensureConnected(provider);
+  const connector = connectorFor(provider);
+  const fallbackName = catalog.name || "catalog";
+  // Spelled out in full so the check and the push agree on the file.
+  const target = targetPath(path, fallbackName);
   const tx = beginTransfer(catalog.id, "building");
+  let conn: Connection | null = null;
   try {
+    conn = await openSession(provider);
     const { bytes, contentRev } = await buildAmcFile(catalog.id, {
       ...session(),
       onProgress: (done, total, phase) => { tx.progress(done, total, phase); onProgress?.(done, total, phase); },
     });
-    const fallbackName = catalog.name || "catalog";
+    refuseIfMoved(await cf.catalogInfo(catalog.id), true); // not even here an unfinished re-import
+    const remote = await refreshed(provider, conn.session);
+    if (!opts.overwrite && (await connector.listAmc(remote, target, false)).length) {
+      throw new Error(`"${target}" already exists on ${providerLabel(provider)} — nothing was uploaded`);
+    }
     tx.progress(0, bytes.byteLength, "uploading");
     onProgress?.(0, bytes.byteLength, "uploading");
-    const { sourceRef, stat } = await connectorFor(provider).pushToPath(
-      storage, path, fallbackName, bytes, (up, total) => {
+    const { sourceRef, stat } = await connector.pushToPath(
+      remote, target, fallbackName, bytes, (up, total) => {
         tx.progress(up, total, "uploading");
         onProgress?.(up, total, "uploading");
       },
@@ -495,7 +758,7 @@ export async function pushAdoptingOrigin(
     return sourceRef;
   } finally {
     tx.end();
-    disconnect();
+    conn?.close();
   }
 }
 
@@ -505,8 +768,6 @@ export async function pushAdoptingOrigin(
 type RemoteVerdict = {
   id: string;
   state: "match" | "differs" | "missing";
-  remote_fingerprint?: string | null;
-  remote_size?: number | null;
 };
 
 /**
@@ -520,8 +781,16 @@ type RemoteVerdict = {
  * age.
  *
  * Best-effort: any failure leaves the affected catalogs' cached verdicts alone.
+ *
+ * Only verdicts are recorded, never the remote's current fingerprint: that is
+ * the baseline of the last push or pull, and moving it onto a changed file would
+ * make the next pass call the change "match".
  */
 export async function checkRemoteStates(catalogs: CatalogRow[]): Promise<void> {
+  // Without the config every provider looks credential-less and is skipped.
+  if (!cloudSettings.loaded) await loadCloudConfig();
+
+  const seen = new Map(catalogs.map((c) => [c.id, transferCount.get(c.id)]));
   const byProvider = new Map<string, CatalogRow[]>();
   for (const c of catalogs) {
     if (!c.source_ref) continue;
@@ -535,8 +804,10 @@ export async function checkRemoteStates(catalogs: CatalogRow[]): Promise<void> {
 
   for (const [provider, list] of byProvider) {
     if (!cloudSettings.providers[provider]?.hasCredential) continue;
+    const connector = connectorFor(provider);
+    let conn: Connection;
     try {
-      await ensureConnected(provider);
+      conn = await openSession(provider);
     } catch {
       continue; // no session, no verdict — the cached one stands
     }
@@ -546,8 +817,7 @@ export async function checkRemoteStates(catalogs: CatalogRow[]): Promise<void> {
       if (!c.remote_fingerprint) continue;
       try {
         const { locator } = parseSourceRef(c.source_ref!);
-        const connector = connectorFor(provider);
-        const file = await connector.resolveLocator(storage, locator);
+        const file = await connector.resolveLocator(conn.session, locator);
         if (!file) {
           verdicts.push({ id: c.id, state: "missing" });
           continue;
@@ -558,22 +828,20 @@ export async function checkRemoteStates(catalogs: CatalogRow[]): Promise<void> {
           fingerprint: c.remote_fingerprint,
           size: c.remote_size ?? 0,
         });
-        verdicts.push({
-          id: c.id,
-          state: same ? "match" : "differs",
-          remote_fingerprint: file.fingerprint || null,
-          remote_size: file.size,
-        });
+        verdicts.push({ id: c.id, state: same ? "match" : "differs" });
       } catch {
         /* leave this catalog's cached verdict in place */
       }
     }
-    disconnect(); // ephemeral: nothing stays connected after a check
+    conn.close();
   }
 
-  if (verdicts.length) {
+  // A transfer that started meanwhile knows better, and a failed re-import's
+  // "differs" must not be papered over by a "match" from before it.
+  const current = verdicts.filter((v) => !transfers[v.id] && transferCount.get(v.id) === seen.get(v.id));
+  if (current.length) {
     try {
-      await cf.setRemoteStates(verdicts);
+      await cf.setRemoteStates(current);
     } catch {
       /* the badges just stay stale */
     }

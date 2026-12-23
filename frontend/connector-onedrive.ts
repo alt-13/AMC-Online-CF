@@ -42,6 +42,8 @@ const GRAPH = "https://graph.microsoft.com/v1.0";
 const DRIVE = `${GRAPH}/me/drive`;
 /** Upload chunk. Graph requires a multiple of 320 KiB; this is 9.375 MiB. */
 const CHUNK = 320 * 1024 * 30;
+/** Pauses before each re-read for a hash Graph had not computed yet. */
+const HASH_WAITS_MS = [0, 1000, 2000, 4000];
 
 // --- auth (PKCE in a popup, see oauthpkce.ts) --------------------------------
 
@@ -276,13 +278,17 @@ async function upload(
       const item = (await res.json()) as DriveItem;
       const stat = statOf(item);
       if (stat.fingerprint) return { ...stat, size: stat.size || bytes.byteLength };
-      // Graph can answer before it has hashed the new content; one re-read
-      // usually has it, and "" (unknown) is a safe fallback either way.
-      const fresh = await optional(
-        api(s, `${DRIVE}/items/${encodeURIComponent(item.id)}`),
-      ).catch(() => null);
-      const after = fresh ? statOf((await fresh.json()) as DriveItem) : stat;
-      return { ...after, size: after.size || bytes.byteLength };
+      // Graph can answer before it has hashed the new content, so re-read for a
+      // few seconds. Giving up on "" (unknown) is safe, but makes the next Sync
+      // ask the user. Another size is someone else's newer file, not this push.
+      for (const wait of HASH_WAITS_MS) {
+        await new Promise((r) => setTimeout(r, wait));
+        const after = await api(s, `${DRIVE}/items/${encodeURIComponent(item.id)}`)
+          .then(async (r) => statOf((await r.json()) as DriveItem))
+          .catch(() => null);
+        if (after?.fingerprint && after.size === bytes.byteLength) return after;
+      }
+      return { fingerprint: "", size: bytes.byteLength };
     }
     if (res.status !== 202) throw new GraphError(await graphError(res), res.status);
     // 202 = "keep going": Graph reports what it actually committed as
@@ -372,7 +378,9 @@ export const onedriveConnector: CloudConnector = {
     ).json()) as DriveItem;
     const url = item["@microsoft.graph.downloadUrl"];
     if (!url) throw new Error("OneDrive gave no download URL for this file");
-    return streamToBytes(await fetch(url), file.size, onProgress);
+    const res = await fetch(url);
+    if (!res.ok) throw new GraphError(await graphError(res), res.status);
+    return streamToBytes(res, file.size, onProgress);
   },
 
   pushToLocator(session, locator, bytes, onProgress) {

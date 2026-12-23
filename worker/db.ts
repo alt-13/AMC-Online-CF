@@ -222,13 +222,13 @@ export async function insertCatalog(env: Env, c: CatalogRow): Promise<void> {
     `INSERT INTO catalogs
        (id, tenant_id, version, name, mail, site, description,
         cfp_column_settings, cfp_gui_properties, text_encoding, source_ref,
-        created_at, updated_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        created_at, updated_at, display_name)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
   )
     .bind(
       c.id, c.tenant_id, c.version, c.name, c.mail, c.site, c.description,
       c.cfp_column_settings, c.cfp_gui_properties, c.text_encoding ?? "utf-8",
-      c.source_ref ?? null, c.created_at, c.updated_at,
+      c.source_ref ?? null, c.created_at, c.updated_at, c.display_name ?? "",
     )
     .run();
 }
@@ -248,29 +248,53 @@ export async function catalogsBySource(
   return results ?? [];
 }
 
+/** Limits an import write to a catalog's newest re-import. Binds the catalog id
+ *  and the token of deleteCatalogContents; null (a new import, an older client)
+ *  always passes. */
+const CURRENT_REIMPORT =
+  `EXISTS (SELECT 1 FROM catalogs WHERE id = ? AND synced_rev = COALESCE(?, synced_rev))`;
+
 /**
  * Bump a catalog's local revision. MUST be called from every mutation that
  * changes what an export would produce — otherwise the sync badge lies, which
  * is the one failure mode worse than a slow sync (a wrongly-clean badge loses
  * data). Call sites: movie create / update / delete, and each import chunk.
  *
- * Replaces the old touchCatalog, which only ever ran on import and create.
+ * `writes` are the mutation itself, run in the same transaction: a re-import
+ * comparing content_rev in between would otherwise miss the edit. Returns the new
+ * revision, or null when `reimport` is no longer the catalog's newest re-import.
  */
-export async function bumpCatalogRev(env: Env, id: string, now: number): Promise<number> {
-  await env.DB.prepare(
-    `UPDATE catalogs SET content_rev = content_rev + 1, updated_at = ? WHERE id = ?`,
-  )
-    .bind(now, id)
-    .run();
-  const row = await env.DB.prepare(`SELECT content_rev FROM catalogs WHERE id = ?`)
-    .bind(id)
-    .first<{ content_rev: number }>();
-  return row?.content_rev ?? 0;
+export async function bumpCatalogRev(
+  env: Env,
+  id: string,
+  now: number,
+  writes: D1PreparedStatement[],
+  reimport: number | null = null,
+): Promise<number | null> {
+  const results = await env.DB.batch<{ content_rev: number }>([
+    ...writes,
+    env.DB.prepare(
+      `UPDATE catalogs SET content_rev = content_rev + 1, updated_at = ?
+        WHERE id = ? AND synced_rev = COALESCE(?, synced_rev) RETURNING content_rev`,
+    ).bind(now, id, reimport),
+  ]);
+  return results[writes.length].results[0]?.content_rev ?? null;
 }
 
 /** Record the outcome of a successful push. `syncedRev` is the content_rev the
  *  push actually COVERED (captured before the upload started), never the
- *  current one — an edit made during a multi-minute upload must stay pending. */
+ *  current one — an edit made during a multi-minute upload must stay pending.
+ *
+ *  Returns whether the row holds this outcome, also when it already did (a resent
+ *  report). False for one that was overtaken: a push must not clear the marker of
+ *  an unfinished re-import (only a re-import of an older client, without a token,
+ *  reports the current revision then) nor replace the baseline of a later sync,
+ *  whose synced_rev is higher. A re-import, identified by its token, records only
+ *  while it is the newest and unfinished.
+ *
+ *  An overtaken push may have put its older file over what the later sync covered,
+ *  so the library can hold the only copy of those edits. The row must then read
+ *  "conflict", never "changed externally", which offers a re-import as harmless. */
 export async function setSyncState(
   env: Env,
   id: string,
@@ -281,21 +305,42 @@ export async function setSyncState(
     remote_size: number;
     last_sync_at: number;
   },
-): Promise<void> {
-  await env.DB.prepare(
-    `UPDATE catalogs SET synced_rev = ?, content_hash = ?, remote_fingerprint = ?,
-            remote_size = ?, last_sync_at = ?, remote_state = 'match', remote_checked_at = ?
-      WHERE id = ?`,
-  )
-    .bind(
+  reimport: number | null = null,
+): Promise<boolean> {
+  const results = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE catalogs SET synced_rev = ?1, content_hash = ?2, remote_fingerprint = ?3,
+              remote_size = ?4, last_sync_at = ?5, remote_state = 'match', remote_checked_at = ?5
+        WHERE id = ?6 AND CASE WHEN ?7 IS NULL
+          THEN synced_rev <= ?1 AND (content_hash IS NOT '' OR content_rev = ?1)
+          ELSE synced_rev = ?7 AND content_hash = '' END`,
+    ).bind(
       s.synced_rev, s.content_hash, s.remote_fingerprint,
-      s.remote_size, s.last_sync_at, s.last_sync_at, id,
-    )
-    .run();
+      s.remote_size, s.last_sync_at, id, reimport,
+    ),
+    // Matches only if the push above was refused. MAX: one pending revision is
+    // enough, so a repeated report adds none.
+    env.DB.prepare(
+      `UPDATE catalogs SET remote_state = 'differs', content_rev = MAX(content_rev, synced_rev + 1)
+        WHERE id = ?1 AND ?2 IS NULL AND (synced_rev > ?3 OR content_hash = '')`,
+    ).bind(id, reimport, s.synced_rev),
+    env.DB.prepare(
+      `SELECT 1 FROM catalogs
+        WHERE id = ? AND synced_rev = ? AND content_hash = ? AND remote_fingerprint = ?`,
+    ).bind(id, s.synced_rev, s.content_hash, s.remote_fingerprint),
+  ]);
+  return results[2].results.length > 0;
 }
 
 /** Batch-record remote check verdicts. One D1 batch for the whole pass, since
- *  a single Mega login covers every catalog. */
+ *  a single Mega login covers every catalog.
+ *
+ *  The stored fingerprint/size are the baseline of the last AGREED content, so
+ *  only a "match" may move them (a provider can re-stamp identical bytes).
+ *  Recording a differing file's fingerprint would make the next check compare
+ *  that file with itself and report "match".
+ *  A "match" for a row without a baseline is dropped: a re-import cleared it
+ *  while the check was running, so the verdict is about the old contents. */
 export async function setRemoteStates(
   env: Env,
   tenantId: string,
@@ -313,16 +358,18 @@ export async function setRemoteStates(
         SET remote_state = ?, remote_checked_at = ?,
             remote_fingerprint = COALESCE(?, remote_fingerprint),
             remote_size = COALESCE(?, remote_size)
-      WHERE id = ? AND tenant_id = ?`,
+      WHERE id = ? AND tenant_id = ?
+        AND (? <> 'match' OR remote_fingerprint IS NOT NULL)`,
   );
   await env.DB.batch(
-    rows.map((r) =>
-      stmt.bind(
+    rows.map((r) => {
+      const agreed = r.state === "match";
+      return stmt.bind(
         r.state, r.checked_at,
-        r.remote_fingerprint ?? null, r.remote_size ?? null,
-        r.id, tenantId,
-      ),
-    ),
+        (agreed && r.remote_fingerprint) || null, agreed ? r.remote_size ?? null : null,
+        r.id, tenantId, r.state,
+      );
+    }),
   );
 }
 
@@ -374,46 +421,94 @@ export async function deleteCatalog(env: Env, id: string): Promise<void> {
 }
 
 /** Delete a catalog's CONTENTS but keep the catalog row itself. Used by
- *  re-import, which writes a fresh .amc into an existing catalog so its id,
- *  source_ref and sync bookkeeping survive. */
-export async function deleteCatalogContents(env: Env, catalogId: string): Promise<void> {
-  await env.DB.batch([
+ *  re-import, which writes a fresh .amc into an existing catalog so its id and
+ *  source_ref survive.
+ *
+ *  Also drops the sync baseline and bumps the revision, which derives as
+ *  "conflict" until the finished re-import records a new sync state. Otherwise
+ *  a re-import that dies halfway would read "synced" (losing data unnoticed) or
+ *  "not-synced" (one click pushes the half-empty library over the good file).
+ *  content_hash '' (never NULL, which also means "never synced") marks the
+ *  re-import as unfinished: no push, forced or not, goes past it.
+ *
+ *  With `agreedRev`, nothing happens unless content_rev still equals it. Every
+ *  statement carries the condition because D1 has no interactive transactions.
+ *
+ *  Returns the re-import's token, or null if nothing was deleted. The token is the
+ *  revision this call moved the catalog past, kept in synced_rev (meaningless until
+ *  the re-import finishes): the next call stores a higher one, while edits and
+ *  import chunks move only content_rev. */
+export async function deleteCatalogContents(
+  env: Env,
+  catalogId: string,
+  now: number,
+  agreedRev: number | null = null,
+): Promise<number | null> {
+  const target = `(SELECT id FROM catalogs WHERE id = ?1 AND content_rev = COALESCE(?2, content_rev))`;
+  const results = await env.DB.batch<{ synced_rev: number }>([
     // movie_extras cascades from movies via FK, but be explicit: the FK is only
     // enforced when PRAGMA foreign_keys is on for the connection.
     env.DB.prepare(
-      `DELETE FROM movie_extras WHERE movie_id IN (SELECT id FROM movies WHERE catalog_id = ?)`,
-    ).bind(catalogId),
-    env.DB.prepare(`DELETE FROM movies WHERE catalog_id = ?`).bind(catalogId),
-    env.DB.prepare(`DELETE FROM custom_field_defs WHERE catalog_id = ?`).bind(catalogId),
+      `DELETE FROM movie_extras WHERE movie_id IN (SELECT id FROM movies WHERE catalog_id = ${target})`,
+    ).bind(catalogId, agreedRev),
+    env.DB.prepare(`DELETE FROM movies WHERE catalog_id = ${target}`).bind(catalogId, agreedRev),
+    env.DB.prepare(`DELETE FROM custom_field_defs WHERE catalog_id = ${target}`).bind(catalogId, agreedRev),
+    // Last: it moves the revision the others compare.
+    env.DB.prepare(
+      `UPDATE catalogs SET synced_rev = content_rev, content_rev = content_rev + 1, updated_at = ?3,
+              remote_state = 'differs', remote_checked_at = ?3,
+              remote_fingerprint = NULL, remote_size = NULL, content_hash = ''
+        WHERE id = ${target} RETURNING synced_rev`,
+    ).bind(catalogId, agreedRev, now),
   ]);
+  return results[3].results[0]?.synced_rev ?? null;
 }
 
 // --- custom field defs -----------------------------------------------------
 
+/** Insert a catalog's defs. `header` (re-import only) replaces the .amc header
+ *  columns of the already verified catalog in the same transaction, so header
+ *  and defs can never describe two different files. Returns false, writing
+ *  nothing, when `reimport` is no longer the catalog's newest re-import. */
 export async function insertCustomFieldDefs(
   env: Env,
+  catalogId: string,
   defs: CustomFieldDefRow[],
-): Promise<void> {
-  if (!defs.length) return;
+  header?: CatalogRow,
+  reimport: number | null = null,
+): Promise<boolean> {
   const stmt = env.DB.prepare(
     `INSERT INTO custom_field_defs
        (id, catalog_id, ordinal, tag, name, field_ext, field_type, default_value,
         media_info, multi_values, multi_values_sep, multi_values_rmp, multi_values_patch,
         excluded_in_scripts, gui_properties, list_values, list_auto_add, list_sort,
         list_auto_complete, list_use_catalog_values)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+     SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE ${CURRENT_REIMPORT}`,
   );
-  await env.DB.batch(
-    defs.map((d) =>
-      stmt.bind(
-        d.id, d.catalog_id, d.ordinal, d.tag, d.name, d.field_ext, d.field_type,
-        d.default_value, d.media_info, d.multi_values, d.multi_values_sep,
-        d.multi_values_rmp, d.multi_values_patch, d.excluded_in_scripts,
-        d.gui_properties, d.list_values, d.list_auto_add, d.list_sort,
-        d.list_auto_complete, d.list_use_catalog_values,
-      ),
+  const stmts = defs.map((d) =>
+    stmt.bind(
+      d.id, d.catalog_id, d.ordinal, d.tag, d.name, d.field_ext, d.field_type,
+      d.default_value, d.media_info, d.multi_values, d.multi_values_sep,
+      d.multi_values_rmp, d.multi_values_patch, d.excluded_in_scripts,
+      d.gui_properties, d.list_values, d.list_auto_add, d.list_sort,
+      d.list_auto_complete, d.list_use_catalog_values, catalogId, reimport,
     ),
   );
+  if (header) {
+    stmts.push(
+      env.DB.prepare(
+        `UPDATE catalogs SET version = ?, name = ?, display_name = ?, mail = ?, site = ?,
+                description = ?, cfp_column_settings = ?, cfp_gui_properties = ?, text_encoding = ?
+          WHERE id = ? AND tenant_id = ? AND synced_rev = COALESCE(?, synced_rev)`,
+      ).bind(
+        header.version, header.name, header.display_name ?? "", header.mail, header.site,
+        header.description, header.cfp_column_settings, header.cfp_gui_properties,
+        header.text_encoding, header.id, header.tenant_id, reimport,
+      ),
+    );
+  }
+  stmts.push(env.DB.prepare(`SELECT 1 WHERE ${CURRENT_REIMPORT}`).bind(catalogId, reimport));
+  return (await env.DB.batch(stmts))[stmts.length - 1].results.length > 0;
 }
 
 export async function getCustomFieldDefs(
@@ -449,74 +544,71 @@ const MOVIE_COLS = [
 const SORT_TITLE_SQL =
   `lower(CASE WHEN translated_title <> '' THEN translated_title ELSE original_title END)`;
 
-export async function insertMovies(env: Env, movies: MovieRow[]): Promise<void> {
-  if (!movies.length) return;
+// The movie/extras writes below only build statements: they take effect through
+// bumpCatalogRev, in one transaction with the revision they cause.
+
+export function insertMovies(
+  env: Env,
+  movies: MovieRow[],
+  reimport: number | null = null,
+): D1PreparedStatement[] {
   const placeholders = MOVIE_COLS.map(() => "?").join(",");
   const stmt = env.DB.prepare(
-    `INSERT INTO movies (${MOVIE_COLS.join(",")}) VALUES (${placeholders})`,
+    `INSERT INTO movies (${MOVIE_COLS.join(",")}) SELECT ${placeholders} WHERE ${CURRENT_REIMPORT}`,
   );
-  await env.DB.batch(
-    movies.map((m) => stmt.bind(...MOVIE_COLS.map((c) => (m as unknown as Record<string, unknown>)[c]))),
-  );
-}
-
-export async function insertExtras(env: Env, extras: ExtraRow[]): Promise<void> {
-  if (!extras.length) return;
-  const stmt = env.DB.prepare(
-    `INSERT INTO movie_extras
-       (id, movie_id, ordinal, checked, tag, title, category, url, description,
-        comments, created_by, pic_path, poster_key)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-  );
-  await env.DB.batch(
-    extras.map((e) =>
-      stmt.bind(
-        e.id, e.movie_id, e.ordinal, e.checked, e.tag, e.title, e.category,
-        e.url, e.description, e.comments, e.created_by, e.pic_path, e.poster_key,
-      ),
+  return movies.map((m) =>
+    stmt.bind(
+      ...MOVIE_COLS.map((c) => (m as unknown as Record<string, unknown>)[c]), m.catalog_id, reimport,
     ),
   );
 }
 
-/** Replace ALL of a movie's extras in one transaction (delete + re-insert).
+export function insertExtras(
+  env: Env,
+  catalogId: string,
+  extras: ExtraRow[],
+  reimport: number | null = null,
+): D1PreparedStatement[] {
+  const stmt = env.DB.prepare(
+    `INSERT INTO movie_extras
+       (id, movie_id, ordinal, checked, tag, title, category, url, description,
+        comments, created_by, pic_path, poster_key)
+     SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE ${CURRENT_REIMPORT}`,
+  );
+  return extras.map((e) =>
+    stmt.bind(
+      e.id, e.movie_id, e.ordinal, e.checked, e.tag, e.title, e.category,
+      e.url, e.description, e.comments, e.created_by, e.pic_path, e.poster_key,
+      catalogId, reimport,
+    ),
+  );
+}
+
+/** Replace ALL of a movie's extras (delete + re-insert).
  *  Ordinals come from array order. The caller handles R2 poster cleanup for any
  *  extra removed by the edit — this only touches D1. Mirrors the "edit the whole
  *  movie" model of updateMovie: the client sends the full extras set it wants. */
-export async function replaceExtras(
+export function replaceExtras(
   env: Env,
+  catalogId: string,
   movieId: string,
   extras: ExtraRow[],
-): Promise<void> {
-  const del = env.DB.prepare(`DELETE FROM movie_extras WHERE movie_id = ?`).bind(movieId);
-  if (!extras.length) {
-    await del.run();
-    return;
-  }
-  const ins = env.DB.prepare(
-    `INSERT INTO movie_extras
-       (id, movie_id, ordinal, checked, tag, title, category, url, description,
-        comments, created_by, pic_path, poster_key)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-  );
-  await env.DB.batch([
-    del,
-    ...extras.map((e) =>
-      ins.bind(
-        e.id, e.movie_id, e.ordinal, e.checked, e.tag, e.title, e.category,
-        e.url, e.description, e.comments, e.created_by, e.pic_path, e.poster_key,
-      ),
-    ),
-  ]);
+): D1PreparedStatement[] {
+  return [
+    env.DB.prepare(`DELETE FROM movie_extras WHERE movie_id = ?`).bind(movieId),
+    ...insertExtras(env, catalogId, extras),
+  ];
 }
 
-/** The next free on-disk `number` for a catalog (MAX + 1, or 1 when empty).
+/** The next free on-disk `number` for a catalog (MAX + 1, or 1 when empty),
+ *  capped at what the file's int32 can hold.
  *  Numbers are not unique by design (see schema.sql) — this only keeps a new row
  *  out of an existing series until the user deliberately renumbers it. */
 export async function nextMovieNumber(env: Env, catalogId: string): Promise<number> {
   const row = await env.DB.prepare(`SELECT MAX(number) AS mx FROM movies WHERE catalog_id = ?`)
     .bind(catalogId)
     .first<{ mx: number | null }>();
-  return (row?.mx ?? 0) + 1;
+  return Math.min((row?.mx ?? 0) + 1, MAX_MOVIE_NUMBER);
 }
 
 export interface Page {
@@ -545,6 +637,23 @@ export async function listMovies(
     }
   }
   const { results } = await env.DB.prepare(sql).bind(...binds).all<MovieRow>();
+  return results ?? [];
+}
+
+/** One page of a catalog's movies in on-disk order, for the export. Rows are
+ *  inserted in file order and `movies` is a rowid table, so rowid IS that order;
+ *  films added in the app follow at the end. */
+export async function listMoviesInFileOrder(
+  env: Env,
+  catalogId: string,
+  limit: number,
+  offset: number,
+): Promise<MovieRow[]> {
+  const { results } = await env.DB.prepare(
+    `SELECT * FROM movies WHERE catalog_id = ? ORDER BY rowid LIMIT ? OFFSET ?`,
+  )
+    .bind(catalogId, limit, offset)
+    .all<MovieRow>();
   return results ?? [];
 }
 
@@ -629,11 +738,11 @@ export function normalizeMovieNumber(v: unknown): number | null {
  *  convention, NOT something this layer defines: the frontend asks the user for
  *  the rule (see `SeriesRule` in frontend/fields.ts). Only CREATE assigns a
  *  fresh number, via nextMovieNumber(). */
-export async function updateMovie(
+export function updateMovie(
   env: Env,
   id: string,
   patch: Partial<MovieRow>,
-): Promise<void> {
+): D1PreparedStatement {
   const editable = MOVIE_COLS.filter((c) => c !== "id" && c !== "catalog_id");
   const clean = { ...patch } as Record<string, unknown>;
   // Stamp the row mtime on every update so the conflict dialog can count how
@@ -645,14 +754,12 @@ export async function updateMovie(
     else clean.number = n;
   }
   const cols = editable.filter((c) => c in clean);
-  if (!cols.length) return;
   const set = cols.map((c) => `${c} = ?`).join(", ");
-  await env.DB.prepare(`UPDATE movies SET ${set} WHERE id = ?`)
-    .bind(...cols.map((c) => clean[c]), id)
-    .run();
+  return env.DB.prepare(`UPDATE movies SET ${set} WHERE id = ?`)
+    .bind(...cols.map((c) => clean[c]), id);
 }
 
-export async function deleteMovie(env: Env, id: string): Promise<void> {
+export function deleteMovie(env: Env, id: string): D1PreparedStatement {
   // movie_extras cascades via FK; posters in R2 are cleaned by the caller.
-  await env.DB.prepare(`DELETE FROM movies WHERE id = ?`).bind(id).run();
+  return env.DB.prepare(`DELETE FROM movies WHERE id = ?`).bind(id);
 }

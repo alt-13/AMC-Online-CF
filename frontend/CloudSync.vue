@@ -129,17 +129,27 @@
           />
         </div>
       </div>
-      <p v-else class="basis-full m-0 text-[0.72rem] text-muted">
+      <p v-else-if="!files.length" class="basis-full m-0 text-[0.72rem] text-muted">
         No <code class="bg-elevated px-1.5 rounded">.amc</code> files {{ path ? `at "${path}"` : "at your account root" }}.
       </p>
     </div>
 
     <p v-if="error" class="text-danger text-sm m-0">{{ error }}</p>
+
+    <ConfirmDialog
+      v-if="replaceAsk"
+      title="Unsynced changes will be lost"
+      :message="replaceAsk.message"
+      confirm-label="Import and discard them"
+      danger
+      @confirm="replaceAsk.settle(true)"
+      @cancel="replaceAsk.settle(false)"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from "vue";
+import { ref, computed, onMounted, onBeforeUnmount } from "vue";
 import Button from "primevue/button";
 import InputText from "primevue/inputtext";
 import Password from "primevue/password";
@@ -157,8 +167,11 @@ import {
   disconnect as cloudDisconnect,
   listAmc,
   pull,
+  linkedLibraries,
 } from "./cloud";
+import ConfirmDialog from "./ConfirmDialog.vue";
 import { connectorFor, providerList, type CloudAmcFile } from "./connector";
+import type { CatalogRow } from "./api";
 import { withWakeLock } from "./wakelock";
 import type { ImportPhase } from "../browser/import";
 
@@ -235,6 +248,8 @@ onMounted(async () => {
     } finally {
       reconnecting.value = false;
     }
+  } else if (session.connected) {
+    refresh(); // still connected from before this panel was unmounted
   }
 });
 
@@ -292,8 +307,10 @@ async function forget() {
 
 async function refresh() {
   error.value = "";
+  const provider = session.provider;
   try {
-    files.value = await listAmc(path.value, deep.value);
+    const found = await listAmc(path.value, deep.value);
+    if (session.provider === provider) files.value = found; // else: switched meanwhile
   } catch (e) {
     error.value = msg(e);
   }
@@ -311,6 +328,34 @@ async function applyPath() {
   refresh();
 }
 
+/** Open "this discards edits" question, or null. */
+const replaceAsk = ref<{ message: string; settle: (ok: boolean) => void } | null>(null);
+
+// Set once a library was opened over this panel: it may be the one to replace.
+let gone = false;
+onBeforeUnmount(() => { gone = true; });
+
+/** Importing replaces the library already linked to this file; ask first when
+ *  that one holds edits the cloud file does not. */
+async function mayReplace(f: CloudAmcFile, linked: CatalogRow[]): Promise<boolean> {
+  const dirty = linked.filter((c) => c.content_rev > c.synced_rev);
+  if (!dirty.length) return true;
+  const names = dirty.map((c) => `"${c.name || "(untitled)"}"`).join(", ");
+  const pending = dirty.reduce((n, c) => n + c.content_rev - c.synced_rev, 0);
+  try {
+    return await new Promise<boolean>((resolve) => {
+      replaceAsk.value = {
+        message:
+          `Importing "${f.name}" replaces ${names}, which has ${pending} ` +
+          `change${pending === 1 ? "" : "s"} that were never synced to the cloud.`,
+        settle: resolve,
+      };
+    });
+  } finally {
+    replaceAsk.value = null;
+  }
+}
+
 async function pullFile(f: CloudAmcFile) {
   if (importing.value) return;
   importing.value = f.name;
@@ -319,8 +364,10 @@ async function pullFile(f: CloudAmcFile) {
   pTotal.value = 0;
   error.value = "";
   try {
+    const linked = await linkedLibraries(f);
+    if (gone || !(await mayReplace(f, linked))) return;
     const id = await withWakeLock(() =>
-      pull(f, (d, t, ph) => {
+      pull(f, linked, (d, t, ph) => {
         phase.value = ph;
         pDone.value = d;
         pTotal.value = t;

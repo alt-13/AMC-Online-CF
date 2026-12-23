@@ -8,7 +8,7 @@
 // six-line shim over `runAmcJob`, and `amcworker.ts` falls back to calling it
 // inline where `Worker` is unavailable (tests, ancient browsers).
 
-import { parseCatalog, serializeCatalog } from "../amc/parser";
+import { exportVersion, parseCatalog, serializeCatalog } from "../amc/parser";
 import { catalogToRows, rowsToCatalog } from "../amc/mapping";
 import type {
   CatalogRow,
@@ -143,6 +143,7 @@ export async function runAmcJob(
       return bytes;
     },
   });
+  catalog.version = exportVersion(catalog);
   // Re-encode strings to the catalog's original on-disk codepage so the .amc is
   // byte-identical to what was imported (no-op for UTF-8 catalogs).
   const out = serializeCatalog(toRaw(catalog, job.encoding));

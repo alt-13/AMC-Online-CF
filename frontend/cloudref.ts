@@ -1,6 +1,8 @@
 // Pure helpers for cloud origin keys (catalogs.source_ref) and provider choice.
 // No provider SDK / DOM imports, so this is trivially unit-testable.
 
+import { splitAmcPath } from "../browser/cloudpath";
+
 /** A catalog's source_ref is "<provider>:<provider-specific locator>". Split on
  *  the FIRST colon only — the locator keeps any colons of its own. */
 export function parseSourceRef(ref: string): { provider: string; locator: string } {
@@ -36,4 +38,24 @@ export function pickActiveProvider(
   const credentialed = rows.filter((r) => r.hasCredential);
   if (!credentialed.length) return "mega";
   return credentialed.reduce((a, b) => (b.updatedAt > a.updatedAt ? b : a)).provider;
+}
+
+/** A library's name as a file name without extension. A "/" would be read as a folder. */
+const baseName = (name: string) =>
+  name.replace(/\.amc$/i, "").replace(/\//g, "-").trim() || "catalog";
+
+/** The full file path a push to `path` writes: a folder path gets the library's name. */
+export function targetPath(path: string, libraryName: string): string {
+  const { segments, filename } = splitAmcPath(path);
+  return `/${[...segments, filename ?? `${baseName(libraryName)}.amc`].join("/")}`;
+}
+
+/** Where to suggest putting a library: next to the provider's saved path, under
+ *  the library's own name, avoiding file names other libraries are linked to. */
+export function suggestPath(savedPath: string, libraryName: string, takenNames: string[]): string {
+  const taken = new Set(takenNames.map((n) => n.toLowerCase()));
+  const base = baseName(libraryName);
+  let name = `${base}.amc`;
+  for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${base} (${n}).amc`;
+  return `/${[...splitAmcPath(savedPath).segments, name].join("/")}`;
 }

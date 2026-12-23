@@ -55,6 +55,32 @@ export function clampPagingParam(
   return Math.min(Math.max(min, Math.trunc(n)), max);
 }
 
+/** An optional re-import token or revision: null when absent, undefined when it is
+ *  not an integer. Bound as it came, a junk value could switch its check off. */
+const optionalInt = (v: unknown): number | null | undefined => {
+  if (v === null || v === undefined) return null;
+  const n = Number(v);
+  return Number.isInteger(n) ? n : undefined;
+};
+
+const superseded = (): Response => err(409, "a newer re-import of this catalog has started");
+
+/** A catalog as the UI should see it: most .amc files carry no name, so show the
+ *  filename it was imported from. Never use this for the export bundle — the
+ *  fallback must not end up in the file. */
+const withDisplayName = (c: CatalogRow): CatalogRow => ({
+  ...c,
+  name: c.name.trim() ? c.name : c.display_name || c.name,
+});
+
+/** Delete the R2 objects a removed row pointed at. Legacy per-movie keys only:
+ *  a blob may be shared by other rows, so gc-posters reclaims those (rule 15).
+ *  Keys come from client-written rows, so only this tenant's are touched. */
+async function deleteLegacyPosters(env: Env, tenant: string, keys: Array<string | null>): Promise<void> {
+  const legacy = keys.filter((k): k is string => !!k && k.startsWith(`${tenant}/`) && !isBlobKey(k));
+  if (legacy.length) await env.R2.delete(legacy);
+}
+
 /** Key used to encrypt/decrypt stored cloud credentials: a dedicated
  *  ENCRYPTION_SECRET if provided, else AUTH_SECRET (so existing deploys keep
  *  working, but rotating AUTH_SECRET no longer bricks saved credentials). */
@@ -241,30 +267,40 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
     // a client could otherwise point customFieldDefs at another tenant's catalog.
     const defs = (body.customFieldDefs ?? []).map((d) => ({ ...d, catalog_id: body.catalog.id }));
     await db.insertCatalog(env, body.catalog);
-    await db.insertCustomFieldDefs(env, defs);
+    await db.insertCustomFieldDefs(env, body.catalog.id, defs);
     return json({ catalogId: body.catalog.id }, 201);
   }
 
-  // POST /api/import/custom-field-defs  { catalogId, customFieldDefs }
-  //   Defs only, for the re-import path (the catalog row already exists and
-  //   must keep its id, source_ref and sync bookkeeping).
+  // POST /api/import/custom-field-defs  { catalogId, customFieldDefs, catalog?, reimport? }
+  //   For the re-import path: the catalog row already exists and must keep its
+  //   id and source_ref, but takes the .amc header fields (version, encoding,
+  //   name, …) of `catalog`, the file being imported. With `reimport` (the token
+  //   reimport-begin returned), 409 and nothing written once a newer one began.
   if (p === "/api/import/custom-field-defs" && m === "POST") {
     const body = (await req.json()) as {
       catalogId: string;
       customFieldDefs: CustomFieldDefRow[];
+      catalog?: CatalogRow;
+      reimport?: number;
     };
+    const reimport = optionalInt(body.reimport);
+    if (reimport === undefined) return err(400, "reimport must be an integer");
     const cat = await db.getCatalog(env, t, body.catalogId);
     if (!cat) return err(404, "catalog not found");
     // Trust the server-verified id, never the body's per-def catalog_id.
     const defs = (body.customFieldDefs ?? []).map((d) => ({ ...d, catalog_id: cat.id }));
-    await db.insertCustomFieldDefs(env, defs);
+    const header = body.catalog && { ...body.catalog, id: cat.id, tenant_id: t };
+    if (!(await db.insertCustomFieldDefs(env, cat.id, defs, header, reimport))) return superseded();
     return json({ inserted: defs.length });
   }
 
-  // POST /api/import/movies?catalogId=  — one chunk of movies + their extras
+  // POST /api/import/movies?catalogId=&reimport=  — one chunk of movies + their
+  //   extras. `reimport` as above.
   if (p === "/api/import/movies" && m === "POST") {
     const catalogId = url.searchParams.get("catalogId");
     if (!catalogId) return err(400, "missing catalogId");
+    const reimport = optionalInt(url.searchParams.get("reimport"));
+    if (reimport === undefined) return err(400, "reimport must be an integer");
     const cat = await db.getCatalog(env, t, catalogId);
     if (!cat) return err(404, "catalog not found");
     const body = (await req.json()) as { movies: MovieRow[]; extras: ExtraRow[] };
@@ -273,9 +309,12 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
     const movies = (body.movies ?? []).map((mv) => ({ ...mv, catalog_id: cat.id }));
     const movieIds = new Set(movies.map((mv) => mv.id));
     const extras = (body.extras ?? []).filter((e) => movieIds.has(e.movie_id));
+    let rev: number | null;
     try {
-      await db.insertMovies(env, movies);
-      await db.insertExtras(env, extras);
+      rev = await db.bumpCatalogRev(env, cat.id, Date.now(), [
+        ...db.insertMovies(env, movies, reimport),
+        ...db.insertExtras(env, cat.id, extras, reimport),
+      ], reimport);
     } catch (e) {
       // Surface the real DB error instead of a generic 500 so the import UI can
       // show why (e.g. a UNIQUE constraint) rather than "internal error".
@@ -283,7 +322,7 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
       console.error("import/movies insert failed", detail);
       return err(422, `movie insert failed: ${detail}`);
     }
-    await db.bumpCatalogRev(env, catalogId, Date.now());
+    if (rev === null) return superseded();
     return json({ inserted: movies.length });
   }
 
@@ -302,7 +341,7 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
 
   // GET /api/catalogs  — list this tenant's catalogs
   if (p === "/api/catalogs" && m === "GET") {
-    return json(await db.listCatalogs(env, t));
+    return json((await db.listCatalogs(env, t)).map(withDisplayName));
   }
 
   // ---- cloud sync config (provider + .amc path + encrypted credential) ----
@@ -521,8 +560,7 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
     const patch = (await req.json().catch(() => ({}))) as Partial<MovieRow>;
     const num = await db.nextMovieNumber(env, cat.id);
     const row = newMovieRow(crypto.randomUUID(), cat.id, num, patch, Date.now());
-    await db.insertMovies(env, [row]);
-    const content_rev = await db.bumpCatalogRev(env, cat.id, Date.now());
+    const content_rev = await db.bumpCatalogRev(env, cat.id, Date.now(), db.insertMovies(env, [row]));
     return json({ ...row, content_rev }, 201);
   }
 
@@ -535,7 +573,7 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
       .bind(cat.id)
       .first<{ n: number }>();
     return json({
-      ...cat,
+      ...withDisplayName(cat),
       movie_count: count?.n ?? 0,
       custom_field_defs: defs,
       // Movies written since the last successful push. Rows predating the
@@ -598,9 +636,12 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
     return json({ superseded, pending });
   }
 
-  // POST /api/catalog/:id/reimport-begin
+  // POST /api/catalog/:id/reimport-begin?rev=&cursor=
   //   Clear a catalog's contents so a fresh .amc can be imported INTO it,
-  //   keeping the catalog id, its source_ref and its sync bookkeeping.
+  //   keeping the catalog id and its source_ref. The sync baseline is dropped
+  //   until the finished re-import records a new one. With `rev`, answers 409
+  //   and drops nothing if content_rev has moved past it. The first call returns
+  //   `reimport`, the token this re-import's later writes carry.
   //
   //   Deliberately keeps everything under blobs/: those objects are content-
   //   addressed, so the incoming import will re-reference most of them and the
@@ -613,11 +654,18 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
     // movies cascade to movie_extras; defs cascade from the catalog, so delete
     // them explicitly (the catalog row itself must survive).
     const cursor = url.searchParams.get("cursor") ?? undefined;
-    // Rows go on the first call only; a continuation is a pure R2 sweep.
-    if (!cursor) await db.deleteCatalogContents(env, cat.id);
+    // Rows go on the first call only; a continuation is a pure R2 sweep, and its
+    // `rev` is outdated by that first call.
+    let reimport: number | null = null;
+    if (!cursor) {
+      const rev = optionalInt(url.searchParams.get("rev"));
+      if (rev === undefined) return err(400, "rev must be an integer");
+      reimport = await db.deleteCatalogContents(env, cat.id, Date.now(), rev);
+      if (reimport === null) return err(409, "the catalog was edited meanwhile");
+    }
     const blobs = `${t}/${cat.id}/blobs/`;
     const next = await sweepPrefix(env, `${t}/${cat.id}/`, cursor, (k) => k.startsWith(blobs));
-    return json({ ok: true, next });
+    return json({ ok: true, next, reimport });
   }
 
   // POST /api/catalog/:id/gc-posters?cursor=
@@ -666,7 +714,9 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
   //   The BROWSER computes the fingerprint (it is the only side that runs
   //   megajs and holds the bytes), so it tells us; we just store it. Setting
   //   remote_state = 'match' here is not a guess: we just wrote that file and
-  //   know its identity, so no re-check is needed.
+  //   know its identity, so no re-check is needed. A finished re-import adds its
+  //   token as `reimport`. 409 when a later sync or re-import has overtaken what
+  //   is reported; after a push the row then reads "conflict".
   if (seg[0] === "api" && seg[1] === "catalog" && seg[3] === "sync-state" && m === "POST") {
     const cat = await db.getCatalog(env, t, seg[2]);
     if (!cat) return err(404, "catalog not found");
@@ -675,6 +725,7 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
       content_hash: string;
       remote_fingerprint: string;
       remote_size: number;
+      reimport: number;
     }>;
     if (
       typeof b.synced_rev !== "number" ||
@@ -684,13 +735,16 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
     ) {
       return err(400, "synced_rev, content_hash, remote_fingerprint and remote_size required");
     }
-    await db.setSyncState(env, cat.id, {
+    const reimport = optionalInt(b.reimport);
+    if (reimport === undefined) return err(400, "reimport must be an integer");
+    const stored = await db.setSyncState(env, cat.id, {
       synced_rev: b.synced_rev,
       content_hash: b.content_hash,
       remote_fingerprint: b.remote_fingerprint,
       remote_size: b.remote_size,
       last_sync_at: Date.now(),
-    });
+    }, reimport);
+    if (!stored) return err(409, "the catalog was re-imported or synced meanwhile");
     return json({ ok: true });
   }
 
@@ -763,7 +817,7 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
       });
     }
     if (part === "movies") {
-      return json(await db.listMovies(env, cat.id, { limit, offset }));
+      return json(await db.listMoviesInFileOrder(env, cat.id, limit, offset));
     }
     if (part === "extras") {
       return json(await db.getAllExtras(env, cat.id, { limit, offset }));
@@ -789,11 +843,12 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
       const extrasInput = body.extras;
       delete (body as { extras?: unknown }).extras;
       const patch = body as Partial<MovieRow>;
-      await db.updateMovie(env, id, patch);
+      const writes = [db.updateMovie(env, id, patch)];
+      let orphaned: Array<string | null> = [];
 
       // Replace-all extras when the client sends the set. Ordinals follow array
       // order; ids/poster_key/pic_path round-trip so existing extra posters are
-      // preserved. Posters orphaned by a removed extra are swept from R2.
+      // preserved. Legacy posters orphaned by a removed extra are swept from R2.
       if (Array.isArray(extrasInput)) {
         const old = await db.getExtras(env, id);
         const rows: ExtraRow[] = extrasInput.map((e, i) => ({
@@ -811,15 +866,13 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
           pic_path: String(e.pic_path ?? ""),
           poster_key: typeof e.poster_key === "string" ? e.poster_key : null,
         }));
-        await db.replaceExtras(env, id, rows);
-        const kept = new Set(rows.map((r) => r.poster_key).filter((k): k is string => !!k));
-        const orphans = old
-          .map((e) => e.poster_key)
-          .filter((k): k is string => !!k && !kept.has(k));
-        if (orphans.length) await env.R2.delete(orphans);
+        writes.push(...db.replaceExtras(env, movie.catalog_id, id, rows));
+        const kept = new Set(rows.map((r) => r.poster_key));
+        orphaned = old.map((e) => e.poster_key).filter((k) => !kept.has(k));
       }
 
-      const content_rev = await db.bumpCatalogRev(env, movie.catalog_id, Date.now());
+      const content_rev = await db.bumpCatalogRev(env, movie.catalog_id, Date.now(), writes);
+      await deleteLegacyPosters(env, t, orphaned);
       const updated = await db.getMovie(env, id);
       const extras = await db.getExtras(env, id);
       // content_rev rides along so the workspace's sync button tracks the
@@ -829,12 +882,9 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
     if (m === "DELETE") {
       const movie = await ownedMovie(env, t, id);
       if (!movie) return err(404, "movie not found");
-      if (movie.poster_key) await env.R2.delete(movie.poster_key);
       const extras = await db.getExtras(env, id);
-      const keys = extras.map((e) => e.poster_key).filter((k): k is string => !!k);
-      if (keys.length) await env.R2.delete(keys);
-      await db.deleteMovie(env, id);
-      const content_rev = await db.bumpCatalogRev(env, movie.catalog_id, Date.now());
+      const content_rev = await db.bumpCatalogRev(env, movie.catalog_id, Date.now(), [db.deleteMovie(env, id)]);
+      await deleteLegacyPosters(env, t, [movie.poster_key, ...extras.map((e) => e.poster_key)]);
       return json({ content_rev });
     }
   }

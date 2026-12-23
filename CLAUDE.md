@@ -64,13 +64,13 @@ export:   browser: GET bundle(D1) → fetch posters(R2) → rowsToCatalog → se
 .
 ├── amc/
 │   ├── types.ts        ← TS model; field-for-field mirror of the Python dataclasses
-│   ├── parser.ts       ← ByteReader/ByteWriter + parseCatalog/serializeCatalog (byte-exact)
+│   ├── parser.ts       ← ByteReader/ByteWriter + parseCatalog/serializeCatalog (byte-exact) + exportVersion (rule 6)
 │   ├── codepages.ts    ← bijective Windows-1252/1250/1251 decode/encode (legacy ANSI codecs)
 │   ├── transcode.ts    ← detectEncoding + toReadable(import)/toRaw(export): legacy bytes ↔ readable D1-safe Unicode (rule 5)
 │   ├── posterkey.ts    ← sha256Hex/blobKey/isBlobKey: content-addressed poster keys (rule 15)
 │   └── mapping.ts      ← catalogToRows (import) / rowsToCatalog (export); the poster→R2 split
 ├── schema.sql          ← D1 BASELINE: users, catalogs, custom_field_defs, movies, movie_extras, movies_fts, user_cloud, user_settings (+ `ext_info` via migration 0005)
-├── migrations/         ← incremental deltas applied via `wrangler d1 migrations apply` (0001 catalogs.text_encoding, 0002 multi-provider user_cloud, 0003 sync tracking, 0004 sort_title → expression index, 0005 tmdb_key + ext_info ratings/streaming cache)
+├── migrations/         ← incremental deltas applied via `wrangler d1 migrations apply` (0001 catalogs.text_encoding, 0002 multi-provider user_cloud, 0003 sync tracking, 0004 sort_title → expression index, 0005 tmdb_key + ext_info ratings/streaming cache, 0006 `catalogs.display_name`)
 ├── worker/
 │   ├── index.ts        ← /api/* router: auth gate + CRUD + create + import/export + poster + /api/cloud + sync state + omdb/tmdb keys + extinfo + settings + proxy-image
 │   ├── auth.ts         ← WebCrypto PBKDF2 password hashing + HS256 JWT + refresh cookie
@@ -108,7 +108,7 @@ export:   browser: GET bundle(D1) → fetch posters(R2) → rowsToCatalog → se
 │   ├── cloudref.ts     ← catalog ↔ remote-file reference bookkeeping (source_ref/locator parsing)
 │   ├── syncstatus.ts   ← deriveStatus: the ONE pure sync-status derivation (see SYNC.md)
 │   ├── syncdiff.ts     ← read-only local-vs-remote diff summary for the conflict dialog
-│   ├── amccache.ts     ← Cache Storage for downloaded .amc blobs (pruned on boot)
+│   ├── amccache.ts     ← IndexedDB cache of downloaded .amc blobs, valid only for the fingerprint they were read at (pruned on boot)
 │   ├── nav.ts          ← history-stack helper so hardware Back closes a view, not the app
 │   ├── wakelock.ts     ← hold a screen wake lock across long imports/exports
 │   ├── theme.css       ← `@theme inline` → the var(--c-*) palette, defined twice (:root = light, .dark = dark)
@@ -119,7 +119,7 @@ export:   browser: GET bundle(D1) → fetch posters(R2) → rowsToCatalog → se
 │   ├── CatalogsView.vue    ← top-level screen: import, list catalogs, export/→Mega, drill into a library
 │   ├── MovieListView.vue   ← two-pane workspace for one catalog: virtualized PrimeVue DataTable (search, watched/watchlist filter, create, field-settings) + MovieDetail; lazy-loaded chunk
 │   ├── MovieDetail.vue     ← edit one movie: poster (upload/URL/OMDb), every field (visibility-aware), custom fields, delete
-│   ├── ConflictDialog.vue  ← both sides moved: pick push/pull, with an opt-in remote compare
+│   ├── ConflictDialog.vue  ← the remote moved (and maybe the library too): pick push/pull, with an opt-in remote compare
 │   ├── OmdbDialog.vue      ← search IMDb, pick a title, fetch OMDb → patch + poster URL
 │   ├── BulkImportDialog.vue ← paste "title + year" lines → auto-match, fetch + create each; lists what wasn't added
 │   ├── bulk.ts             ← parseBulkList + bestMatch (pure, unit-tested): which IMDb pick a bulk line trusts
@@ -149,6 +149,9 @@ rowsToCatalog → serializeCatalog` path must both be **byte-identical** to the
 input. Both are verified against a v4.2 fixture written by the Python backend. A
 regression here means the app corrupts people's `.amc` files on export. Never
 merge a parser/mapping change without re-running both round-trips.
+That includes film order (export reads `ORDER BY rowid` = insertion = file order,
+never by number) and the name: the source filename shown for an unnamed catalog
+lives in `catalogs.display_name` and is never exported.
 
 **2. Custom fields are positional, not tagged.**
 In file mode the binary stores N bare Pascal strings in the same order as
@@ -156,6 +159,8 @@ In file mode the binary stores N bare Pascal strings in the same order as
 stores them as a `{tag: value}` JSON map (`movies.custom_values`) for edit
 ergonomics and **re-expands them to on-disk order on export via
 `custom_field_defs.ordinal`**. `ordinal` is authoritative — never reorder defs.
+An `ftBoolean` value is stored as `True` or empty; `""`, `0` and `False` read as
+false (`customBool` in `frontend/fields.ts`, as the desktop app does).
 
 **3. Ratings are stored ×10.** The binary stores ratings as int×10 (86 = 8.6);
 `-1` = unset. The DB keeps them the same way; the Vue form shows 0.0–10.0.
@@ -203,7 +208,12 @@ in memory — see the full browser→D1→browser→export test in `amc/transcod
 can't perfectly separate Latin-1 vs Latin-2 for some CE languages; `detectEncoding`
 takes an optional override for that (import.ts `legacyEncoding`).
 
-**6. Version gates (read v3.1–v4.2, write v4.2).**
+**6. Version gates (read v3.1–v4.2, write v3.5–v4.2).**
+An export keeps the file's own version while that can hold all the data, else
+writes 4.2; below 3.5 always 4.2 (`exportVersion`, called once in `amcjob.ts`).
+Gating a new field means updating it too, or edits are dropped silently.
+A file that ends mid-record is **rejected** (the Python reader keeps the films
+read so far; here a later sync would overwrite the good copy with them).
 `iColorTag` added v4.1; `iDateWatched`, `iUserRating`, `strWriter`,
 `strComposer`, `strCertification`, `strFilePath`, and the Extras block all added
 v4.2. `custom_field_defs` (catalog header) is v4.0+. `parser.ts` gates fields on
@@ -254,7 +264,7 @@ catalogs are full of duplicates and 0s, so `schema.sql` deliberately carries **n
 `nextMovieNumber()` (MAX+1) only picks a number on CREATE — it is a convenience,
 not a guarantee, and an edit may change it afterwards. Two things follow:
 
-- **Clamp it.** The exporter writes it with `w.i32` → `setInt32(v | 0)`, which
+- **Clamp it** (create caps MAX+1 as well). The exporter writes it with `w.i32` → `setInt32(v | 0)`, which
   **wraps silently**, so a value wider than `MAX_INT32` (`amc/types.ts`) would
   come back out of the `.amc` as a negative — a rule 1 violation reached through
   the edit form. `normalizeMovieNumber()` in `worker/db.ts` clamps at the storage
@@ -292,7 +302,8 @@ table; list filter, counts and header all call it.
 JSON blob. The Worker's `DEFAULT_SETTINGS` in `worker/index.ts` is spread
 *under* the parsed blob on GET, so adding a key there + to `AppSettings`/
 `DEFAULT_SETTINGS` in `frontend/fields.ts` backfills every existing user. Keep
-the two in sync — they are the same shape written twice.
+the two in sync — they are the same shape written twice. A save replaces the
+whole blob, so never save settings that were not successfully loaded first.
 
 **15. Poster keys are content-addressed and immutable.**
 `{tenant}/{catalog}/blobs/{sha256}.jpg` (`amc/posterkey.ts`). The key IS the hash,

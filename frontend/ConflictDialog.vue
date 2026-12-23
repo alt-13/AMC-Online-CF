@@ -1,6 +1,6 @@
 <!--
-  ConflictDialog.vue — the explicit choice when a library AND its cloud .amc have
-  both changed.
+  ConflictDialog.vue — the explicit choice when the cloud .amc is not the file
+  this library was last synced with, whether or not the library changed too.
 
   There is no reliable auto-merge (the format has no movie id, and `number` is
   non-unique and user-editable — rule 12), so the user picks a side. The point of
@@ -19,14 +19,31 @@
     :visible="true"
     modal
     :closable="!busy"
-    header="Both sides have changed"
+    :header="unfinished ? 'A re-import has not finished' : pending ? 'Both sides have changed' : 'The cloud file has changed'"
     :style="{ width: 'min(40rem, 92vw)' }"
+    :pt="{ footer: { class: 'flex-wrap' } }"
     @update:visible="!busy && emit('close')"
   >
     <p class="text-sm text-muted mb-3">
-      <strong class="text-text">{{ catalog.name || "(untitled)" }}</strong> has
-      unsynced changes in the app, and its <code>.amc</code> on the cloud has
-      also changed. There is no safe automatic merge — choose which side to keep.
+      <template v-if="unfinished">
+        A re-import of <strong class="text-text">{{ catalog.name || "(untitled)" }}</strong>
+        stopped halfway or is still running on another device, so films may be missing
+        here. Pushing is blocked because it would overwrite the complete cloud file. If
+        it is still running, let it finish; otherwise take the remote version again,
+        which also stops the other one.
+        If the cloud file was deleted, moved or renamed, export this library or import the
+        file from its new location instead.
+      </template>
+      <template v-else-if="pending">
+        <strong class="text-text">{{ catalog.name || "(untitled)" }}</strong> has
+        unsynced changes in the app, and its <code>.amc</code> on the cloud has
+        also changed. There is no safe automatic merge — choose which side to keep.
+      </template>
+      <template v-else>
+        The <code>.amc</code> on the cloud is not the one
+        <strong class="text-text">{{ catalog.name || "(untitled)" }}</strong> was
+        last synced with — choose which side to keep.
+      </template>
     </p>
 
     <div class="flex flex-col gap-1 text-sm mb-4">
@@ -35,14 +52,14 @@
         {{ pending }} unsynced change{{ pending === 1 ? "" : "s" }} in the app
         <span v-if="touched" class="text-muted">({{ touched }} film{{ touched === 1 ? "" : "s" }} touched)</span>
       </span>
-      <span><i class="pi pi-cloud text-gold mr-1.5" />the cloud file no longer matches what was last pushed</span>
+      <span><i class="pi pi-cloud text-gold mr-1.5" />the cloud file is not the one last synced</span>
     </div>
 
     <div v-if="!diff" class="mb-4">
       <Button
         outlined
         size="small"
-        :disabled="busy"
+        :disabled="!!busy || comparing"
         :label="comparing ? compareLabel : 'Compare with remote…'"
         icon="pi pi-search"
         @click="onCompare()"
@@ -60,19 +77,23 @@
     </div>
 
     <p v-if="error" class="text-danger text-sm mb-3">{{ error }}</p>
+    <p v-if="loadError" class="text-danger text-sm mb-3">
+      {{ loadError }}
+      <Button text size="small" label="Retry" @click="loadInfo()" />
+    </p>
 
     <template #footer>
-      <Button text label="Cancel" :disabled="busy" @click="emit('close')" />
+      <Button text label="Cancel" :disabled="!!busy" @click="emit('close')" />
       <Button
         outlined
         severity="danger"
-        :disabled="busy"
-        :label="busy === 'remote' ? busyLabel : 'Take remote (discard my changes)'"
+        :disabled="busy || !info"
+        :label="busy === 'remote' ? busyLabel : pending ? 'Take remote (discard my changes)' : 'Take remote'"
         @click="onTakeRemote()"
       />
       <Button
         severity="danger"
-        :disabled="busy"
+        :disabled="busy || !info || unfinished"
         :label="busy === 'mine' ? busyLabel : 'Push mine (overwrite the cloud)'"
         @click="onPushMine()"
       />
@@ -81,51 +102,83 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from "vue";
+import { ref, computed, onBeforeUnmount } from "vue";
 import Dialog from "primevue/dialog";
 import Button from "primevue/button";
-import { cf, type CatalogRow, type MovieRow } from "./api";
+import { cf, type CatalogInfo, type CatalogRow } from "./api";
 import { parseCatalog } from "../amc/parser";
 import { detectEncoding, toReadable } from "../amc/transcode";
 import { summarizeDiff, type DiffSummary } from "./syncdiff";
+import { dropCachedAmc } from "./amccache";
 import {
   downloadOriginBytes, syncCatalogToOrigin, reimportFromOrigin,
 } from "./cloud";
 
-const props = defineProps<{ catalog: CatalogRow; localMovies: MovieRow[] }>();
-const emit = defineEmits<{ (e: "close"): void; (e: "resolved"): void }>();
+const props = defineProps<{
+  catalog: CatalogRow;
+  // A callback prop, not an emit: the transfer goes on after an unmount (see
+  // MovieDetail). Then it is also called for a failure, which may have dropped rows.
+  onResolved: (catalogId: string) => void;
+}>();
+const emit = defineEmits<{ (e: "close"): void }>();
 
-const pending = computed(() => Math.max(0, props.catalog.content_rev - props.catalog.synced_rev));
-const touched = ref(0);
+let unmounted = false;
+onBeforeUnmount(() => { unmounted = true; });
+
+/** The server's current row; the prop may be hours old. Null until it is known,
+ *  and neither side can be picked before that. */
+const info = ref<CatalogInfo | null>(null);
+const loadError = ref("");
+const pending = computed(() => {
+  const row = info.value ?? props.catalog;
+  return Math.max(0, row.content_rev - row.synced_rev);
+});
+const touched = computed(() => (info.value as { touched_since_sync?: number } | null)?.touched_since_sync ?? 0);
+/** Set by the re-import when it drops the rows, replaced when it completes. */
+const unfinished = computed(() => info.value?.content_hash === "");
 const diff = ref<DiffSummary | null>(null);
-const remoteBytes = ref<Uint8Array | null>(null);
+/** Bumped when a choice fails: a comparison started before that is outdated. */
+let diffGen = 0;
 const comparing = ref(false);
 const compareLabel = ref("Comparing…");
 const busy = ref<"" | "mine" | "remote">("");
 const busyLabel = ref("Working…");
 const error = ref("");
 
-// The touched-movie count is free on the server and makes the local half
-// concrete ("5 films touched" beats "5 revisions").
-void cf.catalogInfo(props.catalog.id)
-  .then((info) => { touched.value = (info as { touched_since_sync?: number }).touched_since_sync ?? 0; })
-  .catch(() => { /* the revision count alone is still useful */ });
+async function loadInfo() {
+  info.value = null;
+  loadError.value = "";
+  try {
+    info.value = await cf.catalogInfo(props.catalog.id);
+  } catch (e) {
+    loadError.value = `Couldn't read the library's current state: ${e instanceof Error ? e.message : String(e)}`;
+  }
+}
+void loadInfo();
 
 async function onCompare() {
   comparing.value = true;
   error.value = "";
+  const gen = diffGen;
   try {
     const bytes = await downloadOriginBytes(props.catalog, (loaded, total) => {
       compareLabel.value = total
         ? `Comparing… ${Math.round((loaded / total) * 100)}%`
         : "Comparing…";
     });
-    remoteBytes.value = bytes;
     // Read it the same way an import would, so titles match what the DB holds
     // (a legacy catalog's umlauts must go through the codepage — rule 5).
-    const parsed = parseCatalog(bytes);
+    let parsed;
+    try {
+      parsed = parseCatalog(bytes);
+    } catch (e) {
+      // Or every retry would be served the same unreadable download.
+      if (props.catalog.source_ref) await dropCachedAmc(props.catalog.source_ref);
+      throw e;
+    }
     const readable = toReadable(parsed, detectEncoding(parsed));
-    diff.value = summarizeDiff(props.localMovies, readable.movies);
+    const summary = summarizeDiff(await cf.listMovies(props.catalog.id), readable.movies);
+    if (gen === diffGen) diff.value = summary;
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
@@ -133,34 +186,45 @@ async function onCompare() {
   }
 }
 
+async function onFailed(e: unknown) {
+  if (unmounted) return props.onResolved(props.catalog.id);
+  error.value = e instanceof Error ? e.message : String(e);
+  diffGen++;
+  diff.value = null;
+  // It may have moved the revision itself, or been refused because of an edit or
+  // an unfinished re-import the user has not seen yet.
+  await loadInfo();
+}
+
 async function onPushMine() {
+  if (!info.value || unfinished.value) return;
   busy.value = "mine";
   error.value = "";
   try {
     // The push refuses a moved remote by design, so tell it this choice is
     // deliberate.
     await syncCatalogToOrigin(props.catalog, undefined, { force: true });
-    emit("resolved");
+    props.onResolved(props.catalog.id);
   } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e);
+    await onFailed(e);
   } finally {
     busy.value = "";
   }
 }
 
 async function onTakeRemote() {
+  if (!info.value) return;
   busy.value = "remote";
   error.value = "";
   try {
-    // Reuse the compare download if there was one.
     await reimportFromOrigin(
       props.catalog,
       (done, total, phase) => { busyLabel.value = total ? `${phase} ${done}/${total}` : `${phase}…`; },
-      remoteBytes.value ?? undefined,
+      info.value.content_rev,
     );
-    emit("resolved");
+    props.onResolved(props.catalog.id);
   } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e);
+    await onFailed(e);
   } finally {
     busy.value = "";
   }

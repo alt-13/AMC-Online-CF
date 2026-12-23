@@ -12,7 +12,7 @@ own catalog. Known conventions in the wild:
 | All series parked under one number so they sort together | every series has `number = 1` |
 | Each series gets its own number, shared by its episodes | `number = 12` on all 6 episodes |
 | A certification string marks it | `certification = "TV Series"` / `"TV Mini-Series"` |
-| A custom field marks it | `custom_values.SERIES = "1"`, or a `Type` field = `TV` |
+| A custom field marks it | `custom_values.SERIES = "True"`, or a `Type` field = `TV` |
 | A category / media-type string | `category` contains `Series`, `media_type = "TV"` |
 | Nothing — the user has no series | counts are noise |
 

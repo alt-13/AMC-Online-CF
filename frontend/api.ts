@@ -267,16 +267,26 @@ export const cf = {
   },
 
   /** Record the outcome of a push. `syncedRev` must be the content_rev the
-   *  push COVERED (captured before the upload), not the current one. */
+   *  push COVERED (captured before the upload), not the current one; `reimport`
+   *  is the token of a finished re-import. Rejects with a readable message
+   *  when a later sync or re-import overtook it. */
   setSyncState: async (
     catalogId: string,
-    s: { synced_rev: number; content_hash: string; remote_fingerprint: string; remote_size: number },
+    s: {
+      synced_rev: number; content_hash: string; remote_fingerprint: string; remote_size: number;
+      reimport?: number;
+    },
   ): Promise<void> => {
     const res = await authedFetch(
       `/api/catalog/${encodeURIComponent(catalogId)}/sync-state`,
       { method: "POST", body: JSON.stringify(s) },
       { "content-type": "application/json" },
     );
+    if (res.status === 409) {
+      throw new Error(
+        "This library was re-imported or synced on another device meanwhile, so it is not marked as synced. Please check its status before syncing again.",
+      );
+    }
     if (!res.ok) throw new Error(`sync-state -> ${res.status}`);
   },
 
@@ -314,6 +324,15 @@ export const cf = {
     return res.json() as Promise<MovieRow & { content_rev?: number }>;
   },
 
+  /** Store poster bytes under a content-addressed key. */
+  putPoster: async (key: string, bytes: Uint8Array): Promise<void> => {
+    const res = await authedFetch("/api/import/poster", {
+      method: "PUT",
+      body: bytes as BodyInit,
+    }, { "x-poster-key": key, "content-type": "application/octet-stream" });
+    if (!res.ok) throw new Error(`store poster -> ${res.status}`);
+  },
+
   /**
    * Set a movie's poster from an image URL. The heavy lifting stays in the
    * browser (consistent with import/export): the Worker only proxies the fetch
@@ -336,11 +355,7 @@ export const cf = {
     // place. Overwriting would replace the bytes behind a key the browser has
     // cached as immutable, serving the old poster for a year.
     const key = blobKey(_tenantId, movie.catalog_id, await sha256Hex(jpeg));
-    const put = await authedFetch("/api/import/poster", {
-      method: "PUT",
-      body: jpeg as BodyInit,
-    }, { "x-poster-key": key, "content-type": "application/octet-stream" });
-    if (!put.ok) throw new Error(`store poster -> ${put.status}`);
+    await cf.putPoster(key, jpeg);
 
     const updated = await cf.updateMovie(movie.id, { poster_key: key, pic_path: ".jpg" });
     // The row no longer points at the old object. A legacy key belonged to this

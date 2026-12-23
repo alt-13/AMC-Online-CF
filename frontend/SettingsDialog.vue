@@ -313,12 +313,16 @@
       </div>
     </div>
 
+    <p v-if="loadError" class="text-danger text-sm mt-3 mb-0">
+      Couldn't load your settings, so they can't be saved: {{ loadError }}
+      <Button label="Retry" text size="small" @click="loadDraft()" />
+    </p>
     <p v-if="error" class="text-danger text-sm mt-3 mb-0">{{ error }}</p>
 
     <template #footer>
       <Button label="↩ Reset" text @click="reset" />
       <Button label="Cancel" text @click="close" />
-      <Button label="Save" :loading="saving" @click="save" />
+      <Button label="Save" :loading="saving" :disabled="!loaded" @click="save" />
     </template>
   </Dialog>
 </template>
@@ -501,12 +505,22 @@ const keyState = ref<Record<Which, KeyState>>({
 });
 const keyInput = ref<Record<Which, string>>({ omdb: "", tmdb: "" });
 
-onMounted(async () => {
+// A save replaces the whole stored blob, so a draft that never got the stored
+// settings (still the defaults) must not be savable.
+const loaded = ref(false);
+const loadError = ref("");
+async function loadDraft() {
+  loadError.value = "";
   try {
     draft.value = { ...structuredClone(DEFAULT_SETTINGS), ...(await settingsApi.get()) };
-  } catch {
-    /* defaults */
+    loaded.value = true;
+  } catch (e) {
+    loadError.value = e instanceof Error ? e.message : String(e);
   }
+}
+
+onMounted(async () => {
+  await loadDraft();
   for (const k of KEYS) {
     try {
       keyState.value[k.which] = await KEY_API[k.which].keyState();
@@ -549,6 +563,7 @@ function reset() {
   draft.value = { ...draft.value, field_visibility: { desktop: {}, mobile: {} } };
 }
 async function save() {
+  if (!loaded.value) return;
   saving.value = true;
   error.value = "";
   try {

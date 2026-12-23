@@ -17,6 +17,13 @@
   <div class="flex flex-col h-full overflow-hidden bg-bg">
     <div v-if="loading" class="p-8 text-muted text-sm">Loading…</div>
 
+    <!-- Load failed: no form at all, so the film shown before can't be edited
+         under this selection. -->
+    <div v-else-if="!form.id" class="p-8 flex gap-2">
+      <Button icon="pi pi-refresh" label="Retry" outlined size="small" @click="load()" />
+      <Button icon="pi pi-arrow-left" label="Back to list" outlined size="small" class="hidden max-md:inline-flex" @click="$emit('back')" />
+    </div>
+
     <template v-else>
       <!-- ── Header ── -->
       <div
@@ -349,8 +356,8 @@
                 <label class="text-[0.78rem] text-muted text-right pr-1 whitespace-nowrap max-md:text-left max-md:pr-0 max-md:whitespace-normal">{{ def.name || def.tag }}</label>
                 <div class="flex items-center gap-1.5 min-w-0">
                   <Checkbox v-if="customTypeOf(def.tag) === 'ftBoolean'" :binary="true"
-                    :modelValue="custom[def.tag] === '1'"
-                    @update:modelValue="(v: boolean) => custom[def.tag] = v ? '1' : '0'" />
+                    :modelValue="customBool(custom[def.tag])"
+                    @update:modelValue="(v: boolean) => custom[def.tag] = customBoolValue(v)" />
                   <InputText
                     v-else
                     class="w-full"
@@ -572,6 +579,7 @@ import ConfirmDialog from "./ConfirmDialog.vue";
 import {
   isVisible, parseCustom, delphiToDate, dateToDelphi, SENTINEL, MAX_MOVIE_NUMBER,
   COLOR_TAG_COLORS, COLOR_TAG_NAMES, type AppSettings, findDuplicateOnEdit, fieldLabel, isWatched,
+  customBool, customBoolValue,
 } from "./fields";
 
 const props = defineProps<{
@@ -581,15 +589,17 @@ const props = defineProps<{
   /** The catalog's other rows, for the duplicate check on save. Already loaded
    *  in the list, so passing the array costs nothing. */
   siblings: MovieRow[];
+  // Callback props, not emits: Vue drops an emit from an unmounted component,
+  // and an upload or delete can finish after the detail was closed.
+  /** The catalog's new revision, so the parent's sync button stays accurate
+   *  without re-fetching the catalog row after every save. */
+  onChanged: (contentRev?: number) => void;
+  /** deleteMovie's response carries the new content_rev too (a delete is a
+   *  mutation like any other). `id`: the film may no longer be the open one. */
+  onDeleted: (id: string, contentRev?: number) => void;
 }>();
 const emit = defineEmits<{
   (e: "back"): void;
-  // deleteMovie's response carries the catalog's new content_rev too (a delete
-  // is a mutation like any other) — same reason as "changed" below.
-  (e: "deleted", contentRev?: number): void;
-  // The catalog's new revision, so the parent's sync button stays accurate
-  // without re-fetching the catalog row after every save.
-  (e: "changed", contentRev?: number): void;
   // Bubble the OMDb dialog's "open Settings" request up to MovieListView, which
   // owns the SettingsDialog (this view doesn't) — otherwise the key-setup link
   // in the fetch dialog is a dead end when fetching from the editor.
@@ -613,6 +623,8 @@ const deleting = ref(false);
 const urlOpen = ref(false);
 const urlBusy = ref(false);
 const lightboxOpen = ref(false);
+const dupe = ref<MovieRow | null>(null);
+let dupeResolve: ((ok: boolean) => void) | null = null;
 
 const form = reactive({} as MovieRow);
 const custom = reactive<Record<string, string>>({});
@@ -669,12 +681,15 @@ _mq.addEventListener("change", _mqListener);
 // self-hosted MovieForm shortcut).
 const _keyListener = (e: KeyboardEvent) => {
   if (e.key === "Escape") lightboxOpen.value = false;
-  else if (e.key === "F6") { e.preventDefault(); omdbOpen.value = true; }
+  else if (e.key === "F6") { e.preventDefault(); if (form.id) omdbOpen.value = true; }
 };
 window.addEventListener("keydown", _keyListener);
 
 // Reload whenever the selected movie changes (the component instance is reused
-// across row switches — no :key remount).
+// across row switches — no :key remount). Every async action below therefore
+// captures the film's id first and touches the form only while `form.id` is
+// still that id.
+let loadGen = 0;
 watch(() => props.movieId, load, { immediate: true });
 // The list replaces `settings` on save (new object) — refresh the header for a
 // new key, region or rating source.
@@ -688,14 +703,23 @@ onBeforeUnmount(() => {
 });
 
 async function load() {
+  const gen = ++loadGen;
   loading.value = true;
   hydrating.value = true;
   lightboxOpen.value = false;
+  // Dialogs opened for the previous film must not act on this one.
+  omdbOpen.value = deleteOpen.value = urlOpen.value = false;
+  answerDupe(false);
+  posterMsg.value = "";
   error.value = "";
+  dirty.value = false;
+  // Clear stale keys now, not on success: a failed load must not leave the
+  // previous film in the form (the reactive object is reused across reloads).
+  for (const k of Object.keys(form)) delete (form as Record<string, unknown>)[k];
   try {
     const m = await cf.getMovie(props.movieId);
-    // Clear stale keys, then hydrate (reactive object is reused across reloads).
-    for (const k of Object.keys(form)) delete (form as Record<string, unknown>)[k];
+    if (gen !== loadGen) return; // a newer selection is loading
+    hydrating.value = true; // a late poster sync may have reset it meanwhile
     Object.assign(form, m);
     loadedRow = { ...m };
     for (const k of Object.keys(custom)) delete custom[k];
@@ -710,15 +734,15 @@ async function load() {
     void loadPoster(m.poster_key);
     void loadInfo();
   } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e);
+    if (gen !== loadGen) return;
+    error.value = `Couldn't load this film: ${e instanceof Error ? e.message : String(e)}`;
     loading.value = false;
-  } finally {
-    // Start clean; let the hydration mutations flush under `hydrating` so the
-    // deep watcher below only flags real user edits afterwards.
-    dirty.value = false;
-    await nextTick();
-    hydrating.value = false;
   }
+  // Start clean; let the hydration mutations flush under `hydrating` so the
+  // deep watcher below only flags real user edits afterwards.
+  dirty.value = false;
+  await nextTick();
+  if (gen === loadGen) hydrating.value = false;
 }
 
 async function loadPoster(key: string | null) {
@@ -852,8 +876,6 @@ function setRating(k: string, v: string) {
 // The saved-row snapshot the duplicate check compares against, so an edit that
 // leaves the compared field alone never warns. Refreshed on load and on save.
 let loadedRow: Partial<MovieRow> = {};
-const dupe = ref<MovieRow | null>(null);
-let dupeResolve: ((ok: boolean) => void) | null = null;
 const dupeFieldLabel = computed(() =>
   fieldLabel(props.settings.duplicate_field, props.defs).toLowerCase(),
 );
@@ -876,12 +898,20 @@ function answerDupe(ok: boolean) {
   dupeResolve = null;
 }
 
-async function save(): Promise<boolean> {
-  const patch: Partial<MovieRow> & { extras: Extra[] } = {
-    ...form,
+/** What a save sends. Not the poster columns: poster changes persist through
+ *  their own requests, and a save overlapping one would put the old key back. */
+function editState(): Partial<MovieRow> & { extras: Extra[] } {
+  const { poster_key: _key, pic_path: _path, ...fields } = form;
+  return {
+    ...fields,
     custom_values: JSON.stringify(custom),
-    extras: extras.value,
+    extras: extras.value.map((e) => ({ ...e })),
   };
+}
+
+async function save(): Promise<boolean> {
+  const id = form.id;
+  const patch = editState();
   // Ask before the write, not after — cancelling leaves the form dirty and open.
   if (!(await allowDuplicate(patch))) return false;
   saving.value = true;
@@ -890,24 +920,35 @@ async function save(): Promise<boolean> {
     // content_rev rides along on the update response so the workspace's sync
     // button stays accurate without a separate catalog refetch. Destructure it
     // out before merging so it never lands as a stray key on `form`.
-    const { extras: savedExtras, content_rev, ...movieOnly } = await cf.updateMovie(form.id, patch);
+    const { extras: savedExtras, content_rev, poster_key: _key, pic_path: _path, ...movieOnly } =
+      await cf.updateMovie(id, patch);
+    if (form.id !== id) {
+      props.onChanged(content_rev); // stored, but another film is open now
+      return true;
+    }
+    // Whatever was typed while the request ran stays in the form, unsaved.
+    const typed = JSON.stringify(editState()) !== JSON.stringify(patch);
     // Syncing the server response back into `form`/`extras` mutates the same
     // reactive sources the dirty watcher tracks, and that watcher runs on the
     // next flush (flush:'pre', async). Without this guard it refires *after* we
     // clear `dirty` and re-flags the form dirty, leaving the Save button active.
     // Mirror load(): suppress the watcher across the sync, clear it after flush.
     hydrating.value = true;
-    Object.assign(form, movieOnly);
+    const row = form as Record<string, unknown>;
+    const sent = patch as Record<string, unknown>;
+    for (const [k, v] of Object.entries(movieOnly)) if (row[k] === sent[k]) row[k] = v;
     loadedRow = { ...movieOnly };
-    extras.value = (savedExtras ?? []).map((e) => ({ ...e }));
-    openSet.clear();
-    dirty.value = false;
-    emit("changed", content_rev);
+    if (JSON.stringify(extras.value) === JSON.stringify(patch.extras)) {
+      extras.value = (savedExtras ?? []).map((e) => ({ ...e }));
+      openSet.clear();
+    }
+    dirty.value = typed;
+    props.onChanged(content_rev);
     await nextTick();
     hydrating.value = false;
-    return true;
+    return !typed;
   } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e);
+    if (form.id === id) error.value = e instanceof Error ? e.message : String(e);
     return false;
   } finally {
     saving.value = false;
@@ -938,14 +979,17 @@ window.addEventListener("beforeunload", onBeforeUnload);
 defineExpose({ dirty, save, discard });
 
 async function confirmDelete() {
+  const id = form.id;
   deleting.value = true;
   try {
-    const contentRev = await cf.deleteMovie(form.id);
-    deleteOpen.value = false;
-    emit("deleted", contentRev);
+    const contentRev = await cf.deleteMovie(id);
+    if (form.id === id) deleteOpen.value = false;
+    props.onDeleted(id, contentRev);
   } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e);
-    deleteOpen.value = false;
+    if (form.id === id) {
+      error.value = e instanceof Error ? e.message : String(e);
+      deleteOpen.value = false;
+    }
   } finally {
     deleting.value = false;
   }
@@ -974,9 +1018,28 @@ async function setPosterKeyQuietly(key: string | null) {
   hydrating.value = false;
 }
 
+/** Show a poster change that is already stored for film `id` — if that film is
+ *  still the open one. */
+async function showPoster(id: string, key: string | null) {
+  if (props.movieId !== id) return;
+  // Left and reopened: the load in flight may have read the row before the
+  // change, so read it again.
+  if (form.id !== id) return void load();
+  // Both start now — after an await the open film could be another one.
+  await Promise.all([setPosterKeyQuietly(key), loadPoster(key)]);
+}
+
+/** Progress ("" = done) or failure of a poster action on film `film`. A failure
+ *  is still reported after a switch, under that film's name. */
+function posterStatus(film: Pick<MovieRow, "id" | "original_title">, msg: string, failed = false) {
+  if (form.id === film.id) posterMsg.value = msg;
+  else if (failed) posterMsg.value = `Poster of “${film.original_title || "(untitled)"}”: ${msg}`;
+}
+
 async function onFile(ev: Event) {
   const file = (ev.target as HTMLInputElement).files?.[0];
-  if (!file) return;
+  if (!file || !form.id) return;
+  const film = { ...form } as MovieRow;
   posterMsg.value = "Uploading…";
   try {
     // Re-encode to JPEG in the browser, then content-address it. The key is the
@@ -989,13 +1052,12 @@ async function onFile(ev: Event) {
     const jpeg = new Uint8Array(
       await (await canvas.convertToBlob({ type: "image/jpeg", quality: 0.9 })).arrayBuffer(),
     );
-    const previous = form.poster_key;
-    const key = blobKey(session().tenantId, form.catalog_id, await sha256Hex(jpeg));
+    const previous = film.poster_key;
+    const key = blobKey(session().tenantId, film.catalog_id, await sha256Hex(jpeg));
 
-    await putPoster(key, jpeg);
-    const updated = await cf.updateMovie(form.id, { poster_key: key, pic_path: ".jpg" });
-    await setPosterKeyQuietly(key);
-    await loadPoster(key);
+    await cf.putPoster(key, jpeg);
+    const updated = await cf.updateMovie(film.id, { poster_key: key, pic_path: ".jpg" });
+    await showPoster(film.id, key);
     // Reclaim the old object only if it was a legacy per-movie key (this movie
     // alone could reference it). Blob keys may be shared by identical artwork,
     // so they are left to the GC. Best-effort: the new poster is already live
@@ -1008,10 +1070,10 @@ async function onFile(ev: Event) {
         console.warn(`onFile: failed to delete legacy poster ${previous}`, e);
       }
     }
-    posterMsg.value = "";
-    emit("changed", updated.content_rev);
+    posterStatus(film, "");
+    props.onChanged(updated.content_rev);
   } catch (e) {
-    posterMsg.value = e instanceof Error ? e.message : String(e);
+    posterStatus(film, e instanceof Error ? e.message : String(e), true);
   } finally {
     if (fileInput.value) fileInput.value.value = "";
   }
@@ -1028,20 +1090,21 @@ async function submitUrl(url?: string) {
   }
   // Keep the dialog open with a spinner while fetching; applyPosterUrl reports
   // any failure via posterMsg, so close afterwards either way.
+  const id = form.id;
   urlBusy.value = true;
   await applyPosterUrl(u);
   urlBusy.value = false;
-  urlOpen.value = false;
+  if (form.id === id) urlOpen.value = false;
 }
 
 async function removePoster() {
   if (!form.poster_key) return;
+  const film = { ...form } as MovieRow;
   posterMsg.value = "Removing…";
   try {
-    const previous = form.poster_key;
-    const updated = await cf.updateMovie(form.id, { poster_key: null, pic_path: "" });
-    await setPosterKeyQuietly(null);
-    await loadPoster(null);
+    const previous = film.poster_key;
+    const updated = await cf.updateMovie(film.id, { poster_key: null, pic_path: "" });
+    await showPoster(film.id, null);
     // Reclaim the old object only if it was a legacy per-movie key (this movie
     // alone could reference it). Blob keys may be shared by identical artwork,
     // so they are left to the GC. Best-effort: the clear has already succeeded
@@ -1054,38 +1117,23 @@ async function removePoster() {
         console.warn(`removePoster: failed to delete legacy poster ${previous}`, e);
       }
     }
-    posterMsg.value = "";
-    emit("changed", updated.content_rev);
+    posterStatus(film, "");
+    props.onChanged(updated.content_rev);
   } catch (e) {
-    posterMsg.value = e instanceof Error ? e.message : String(e);
+    posterStatus(film, e instanceof Error ? e.message : String(e), true);
   }
 }
 
-async function putPoster(key: string, bytes: Uint8Array) {
-  const s = session();
-  const res = await fetch("/api/import/poster", {
-    method: "PUT",
-    headers: {
-      "x-poster-key": key,
-      "content-type": "application/octet-stream",
-      ...(s.authHeader ? { authorization: s.authHeader } : {}),
-      "x-tenant-id": s.tenantId,
-    },
-    body: bytes,
-  });
-  if (!res.ok) throw new Error(`store poster -> ${res.status}`);
-}
-
 async function applyPosterUrl(url: string) {
+  const film = { ...form } as MovieRow;
   posterMsg.value = "Fetching…";
   try {
-    const updated = await cf.setPictureFromUrl({ ...form } as MovieRow, url);
-    await setPosterKeyQuietly(updated.poster_key);
-    await loadPoster(updated.poster_key);
-    posterMsg.value = "";
-    emit("changed", updated.content_rev);
+    const updated = await cf.setPictureFromUrl(film, url);
+    await showPoster(film.id, updated.poster_key);
+    posterStatus(film, "");
+    props.onChanged(updated.content_rev);
   } catch (e) {
-    posterMsg.value = e instanceof Error ? e.message : String(e);
+    posterStatus(film, e instanceof Error ? e.message : String(e), true);
   }
 }
 

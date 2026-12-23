@@ -37,8 +37,9 @@ A direct-upload catalog has no `source_ref` (status `local-only`) until
 synced_rev` is the exact number of pending revisions — a counter, not a
 timestamp, so no clock skew between Worker, browser and provider.
 
-Remote half: `content_hash` (of the pushed bytes), `remote_fingerprint`,
-`remote_size`, `remote_state`, `remote_checked_at`, `last_sync_at`.
+Remote half: `content_hash` (of the pushed bytes), `remote_fingerprint` +
+`remote_size` (the **baseline**: the file both sides last agreed on, so a check
+that finds a different file must never move it), `remote_state`, `remote_checked_at`, `last_sync_at`.
 `movies.updated_at` powers "M movies touched since the last sync"
 (`touched_since_sync` on `/api/catalog/:id/info`).
 
@@ -56,6 +57,43 @@ read it. Kinds: `local-only`, `syncing`, `unknown`, `remote-gone`, `synced`,
 re-import, which is idempotent); a false "synced" loses data.** Every ambiguity
 must resolve away from `synced`. Order of the checks in `deriveStatus` is load-
 bearing — each assumes the ones above did not fire.
+
+## A push re-checks the remote
+
+`syncCatalogToOrigin` resolves the remote after the build, right before the
+upload, and compares it with the stored baseline — the cached verdict may be
+hours old. Moved, or no baseline at all → record `differs` and throw
+`RemoteMovedError` (callers open the conflict dialog); a failed lookup fails the
+push; a missing file is re-created. `force` ("Push mine") skips this, but no push
+passes an unfinished re-import (`content_hash = ''`) or a library that was synced
+elsewhere during the build (`last_sync_at` moved): the bytes may be incomplete.
+A first push (`pushAdoptingOrigin`) refuses an existing target unless the user
+confirmed the overwrite. Known limit: a remote change during the upload itself is
+still overwritten. If a later sync was recorded meanwhile, the overtaken push's
+report is refused and leaves the row in `conflict` with at least one revision
+pending: its older file may now be in the cloud, and D1 may hold the only copy of
+the newer edits.
+
+Sessions are shared per provider and counted (`openSession` in `cloud.ts`): close
+only the hold you opened, never the panel's. A joined session that turns out dead
+is replaced once from the stored credential; a refresh token is dropped only when
+the provider rejects the grant. A provider answering from a snapshot
+(Mega's tree) implements `CloudConnector.refresh`.
+
+An import that replaces a library locks it (`TransferState.replacing`: it cannot
+be opened) and re-checks `content_rev` after the download, aborting if it moved.
+A push does not lock. The lock is per tab. Against an edit from another device, a
+re-import also sends the agreed revision with `reimport-begin`, which checks it in
+the transaction that drops the rows. Every edit is stored in one transaction with
+its revision bump, so that check cannot miss one. An edit made while the new rows
+are being written stays pending: a re-import records the revision its own writes
+account for, not the current one. A pull from the cloud panel has just
+the check after the download: an edit made before its `supersede` is still lost.
+
+Two overlapping re-imports: the newer wins. `reimport-begin` returns a token (the
+revision it moved past, kept in `synced_rev` until the re-import finishes), every
+later write of that re-import carries it, and the insert itself checks it: 409 and
+nothing written once a newer one began. A client without a token is not checked.
 
 ## Never merge rows by `number + title`
 
@@ -77,7 +115,7 @@ counts.
 A fingerprint is **opaque**, and only the connector's `sameContent(a, b)`
 compares two. Mega's packs a content CRC next to an mtime, so a byte comparison
 would call a mtime-only touch a change; Drive's is a plain `md5Checksum` and
-OneDrive's a `quickXorHash`/`sha256Hash`, Dropbox's a `content_hash`. An
+OneDrive's a `quickXorHash`/`sha256Hash` (re-read for ~7 s if late), Dropbox's a `content_hash`. An
 empty fingerprint is never a match — the safe direction. A push RETURNS the
 resulting fingerprint, because only the connector knows what the provider
 stored.
@@ -107,8 +145,9 @@ Dropbox reports "not there" as **HTTP 409** with an `error_summary`, not a 404;
 the connector keys its "gone" verdict on that summary, so a 5xx still means "no
 verdict" rather than "deleted".
 
-Downloaded `.amc` blobs are cached in Cache Storage (`frontend/amccache.ts`,
-pruned on boot); `frontend/cloud.ts` bridges provider ↔ import/export and holds
+Downloaded `.amc` blobs are cached in IndexedDB (`frontend/amccache.ts`, pruned
+on boot) with the fingerprint they were read at, and served only while the
+remote still has it; `frontend/cloud.ts` bridges provider ↔ import/export and holds
 the per-user cloud config + remember-me.
 
 ## Sync API
@@ -116,9 +155,9 @@ the per-user cloud config + remember-me.
 | Method & path | Purpose |
 |---|---|
 | `POST /api/catalog/:id/source-ref` | adopt a cloud origin for a catalog that had none |
-| `POST /api/catalog/:id/sync-state` | record a push outcome: `synced_rev`, `content_hash`, fingerprint, size (browser reports; `remote_state = 'match'` is known, not guessed) |
-| `POST /api/catalogs/remote-state` | record a remote-check pass (fingerprint/size/state) with no download |
-| `POST /api/catalog/:id/reimport-begin?cursor=` | replace a catalog's contents in place: drop rows/defs, then page an R2 sweep (catalog row survives) |
+| `POST /api/catalog/:id/sync-state` | record a push or re-import outcome: `synced_rev`, `content_hash`, fingerprint, size, for a re-import also its token `reimport`. 409 when a later sync or re-import has overtaken it: a push may neither clear the unfinished marker nor replace a newer baseline, and makes the row read `conflict` (browser reports; `remote_state = 'match'` is known, not guessed) |
+| `POST /api/catalogs/remote-state` | record a remote-check pass with no download. Fingerprint/size are stored only with `match`, and a `match` for a row without a baseline is ignored |
+| `POST /api/catalog/:id/reimport-begin?rev=&cursor=` | replace a catalog's contents in place: drop rows/defs, then page an R2 sweep (catalog row survives). With `rev` (optional, ignored with a `cursor`), 409 and nothing dropped unless `content_rev` still equals it. Bumps `content_rev`, clears the baseline and sets `differs`, so an unfinished re-import reads `conflict`. `content_hash = ''` marks it until a sync state is recorded; every push, "Push mine" included, is refused on it. Returns the token `reimport` for the writes that follow. The following `POST /api/import/custom-field-defs` also replaces the `.amc` header columns |
 | `POST /api/catalog/:id/supersede` | after a cloud re-pull, drop older catalogs sharing this `source_ref` |
 | `POST /api/catalog/:id/gc-posters?cursor=` | reclaim unreferenced poster blobs, one R2 list page per request |
 

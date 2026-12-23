@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseSourceRef, splitLocator, formatSourceRef, pickActiveProvider } from "./cloudref";
+import { parseSourceRef, splitLocator, formatSourceRef, pickActiveProvider, suggestPath, targetPath } from "./cloudref";
 
 describe("source_ref helpers", () => {
   it("parses provider + locator (locator keeps its own colons)", () => {
@@ -35,5 +35,20 @@ describe("pickActiveProvider", () => {
         { provider: "dropbox", hasCredential: false, updatedAt: 99 },
       ]),
     ).toBe("drive");
+  });
+});
+
+describe("push paths", () => {
+  it("spells out the file a folder or file path writes", () => {
+    expect(targetPath("/Backups", "Films")).toBe("/Backups/Films.amc");
+    expect(targetPath("", "Sci-Fi/Horror")).toBe("/Sci-Fi-Horror.amc");
+    expect(targetPath("Backups/movies.amc", "Films")).toBe("/Backups/movies.amc");
+  });
+
+  it("suggests the library's own name, never the saved file or a linked one", () => {
+    expect(suggestPath("/Backups/movies.amc", "Films", ["movies.amc"])).toBe("/Backups/Films.amc");
+    expect(suggestPath("/Backups/movies.amc", "Movies", ["movies.amc", "movies (2).amc"])).toBe(
+      "/Backups/Movies (3).amc",
+    );
   });
 });

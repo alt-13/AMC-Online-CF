@@ -7,7 +7,7 @@
 -->
 <template>
   <!-- drilled into one library -->
-  <MovieListView v-if="openCatalog" :catalog="openCatalog" :initial-movie-id="openMovieId" @libraries="showLibraries" @changed="onWorkspaceChanged" />
+  <MovieListView v-if="openCatalog" :catalog="openCatalog" :initial-movie-id="openMovieId" @libraries="showLibraries" :on-changed="onWorkspaceChanged" />
 
   <div v-else class="max-w-4xl mx-auto px-4 py-6 flex flex-col gap-4">
     <div class="flex items-center justify-between gap-2">
@@ -68,7 +68,7 @@
             @click.stop="onReimport(c)"
           />
           <Button
-            v-if="chipKind(c) === 'conflict'"
+            v-if="chipKind(c) === 'conflict' || chipKind(c) === 'changed-externally'"
             outlined
             severity="danger"
             size="small"
@@ -120,9 +120,8 @@
     <ConflictDialog
       v-if="conflictFor"
       :catalog="conflictFor"
-      :local-movies="conflictMovies"
-      @close="conflictFor = null"
-      @resolved="conflictFor = null; refresh()"
+      @close="conflictFor = null; refresh({ silent: true })"
+      :on-resolved="onConflictResolved"
     />
   </div>
 </template>
@@ -170,9 +169,10 @@ const MovieListView = defineAsyncComponent({
   loadingComponent: LoadingWorkspace,
   errorComponent: WorkspaceLoadFailed,
 });
-import { cf, downloadAmcFile, session, type CatalogRow, type MovieRow } from "./api";
+import { cf, downloadAmcFile, session, type CatalogRow } from "./api";
 import { providerLabel } from "./connector";
-import { cloudSession, syncCatalogToOrigin, pushAdoptingOrigin, reimportFromOrigin, switchProvider, CloudLoginRequiredError, cloudSettings, checkRemoteStates, transfers, anyTransferActive } from "./cloud";
+import { cloudSession, syncCatalogToOrigin, pushAdoptingOrigin, findPushTarget, RemoteMovedError, reimportFromOrigin, switchProvider, CloudLoginRequiredError, cloudSettings, checkRemoteStates, transfers, anyTransferActive } from "./cloud";
+import { parseSourceRef, splitLocator, suggestPath, targetPath } from "./cloudref";
 import { deriveStatus, formatTransfer } from "./syncstatus";
 import { pushView } from "./nav";
 import ConflictDialog from "./ConflictDialog.vue";
@@ -235,6 +235,10 @@ async function refresh(opts: { silent?: boolean } = {}) {
   error.value = "";
   try {
     catalogs.value = await cf.listCatalogs();
+    // Keep the open workspace's prop on the fresh row: synced_rev and the remote
+    // verdict only ever arrive there, so its sync button would go stale.
+    const open = openCatalog.value;
+    if (open) openCatalog.value = catalogs.value.find((c) => c.id === open.id) ?? open;
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
@@ -247,17 +251,9 @@ function onImported() {
 }
 
 /** The workspace changed something that moves the catalog's sync counters
- *  (an edit, or a completed sync). Reload the list and re-point `openCatalog`
- *  at the fresh row, so the child's prop carries the new synced_rev — without
- *  this, the workspace's sync button would stay visible until the user
- *  navigated away, since synced_rev only ever arrives on the prop. */
-async function onWorkspaceChanged() {
-  const openId = openCatalog.value?.id;
-  await refresh();
-  if (openId) {
-    const fresh = catalogs.value.find((c) => c.id === openId);
-    if (fresh) openCatalog.value = fresh;
-  }
+ *  (an edit, or a completed sync). */
+function onWorkspaceChanged() {
+  void refresh({ silent: true });
 }
 
 const busyId = ref<string | null>(null);
@@ -280,22 +276,20 @@ function clearBusy() {
 }
 
 const conflictFor = ref<CatalogRow | null>(null);
-const conflictMovies = ref<MovieRow[]>([]);
 
 function chipKind(c: CatalogRow) {
   return deriveStatus(c, transfers[c.id]).kind;
 }
 
-/** The dialog's compare step needs the local rows. Fetch them once, here,
- *  rather than holding every catalog's movies in this view. */
-async function onResolve(c: CatalogRow) {
+function onResolve(c: CatalogRow) {
   error.value = "";
-  try {
-    conflictMovies.value = await cf.listMovies(c.id);
-    conflictFor.value = c;
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e);
-  }
+  conflictFor.value = c;
+}
+
+/** May come from a dialog that is long unmounted, so leave another library's open. */
+function onConflictResolved(id: string) {
+  if (conflictFor.value?.id === id) conflictFor.value = null;
+  void refresh();
 }
 
 async function onReimport(c: CatalogRow) {
@@ -304,9 +298,24 @@ async function onReimport(c: CatalogRow) {
   busyKind.value = "reimport";
   error.value = "";
   try {
-    await reimportFromOrigin(c, setBusy);
+    // The row in the list may predate edits made elsewhere, so count afresh.
+    const { content_rev, synced_rev } = await cf.catalogInfo(c.id);
+    const pending = Math.max(0, content_rev - synced_rev);
+    const res = await ask({
+      title: "Re-import from the cloud",
+      message:
+        `Replace the contents of "${c.name || "(untitled)"}" with its cloud file? ` +
+        (pending
+          ? `${pending} unsynced change${pending === 1 ? "" : "s"} will be lost.`
+          : "This library has no unsynced changes."),
+      confirmLabel: "Re-import",
+      danger: pending > 0,
+    });
+    if (res.action !== "confirm") return;
+    await reimportFromOrigin(c, setBusy, content_rev);
     await refresh();
   } catch (e) {
+    await refresh({ silent: true }); // one that died halfway left a conflict
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
     clearBusy();
@@ -333,7 +342,11 @@ async function onSync(c: CatalogRow) {
     if (e instanceof CloudLoginRequiredError) {
       await switchProvider(e.provider).catch(() => {});
       error.value = `Connect ${providerLabel(e.provider)} in the Cloud sync panel above, then press Sync again.`;
+    } else if (e instanceof RemoteMovedError) {
+      await refresh({ silent: true }); // the verdict was just recorded
+      onResolve(catalogs.value.find((x) => x.id === c.id) ?? c);
     } else {
+      await refresh({ silent: true }); // the push may have changed the row; clears `error`
       error.value = e instanceof Error ? e.message : String(e);
     }
   } finally {
@@ -368,7 +381,17 @@ async function onExport(c: CatalogRow) {
     return;
   }
   const provider = cloudSession.provider;
-  const suggested = cloudSettings.providers[provider]?.path || `/${(c.name || "catalog")}.amc`;
+  /** Other libraries' files on this provider, by name. */
+  const linkedTo = (rows: CatalogRow[]) =>
+    rows.flatMap((x) => {
+      const ref = parseSourceRef(x.source_ref ?? "");
+      return ref.provider === provider ? [{ row: x, file: splitLocator(ref.locator).name }] : [];
+    });
+  const suggested = suggestPath(
+    cloudSettings.providers[provider]?.path ?? "",
+    c.name || "catalog",
+    linkedTo(catalogs.value).map((l) => l.file),
+  );
   const destAsk = await ask({
     title: `Upload path on ${providerLabel(provider)}`,
     input: true,
@@ -378,24 +401,48 @@ async function onExport(c: CatalogRow) {
     cancelLabel: "Cancel",
   });
   if (destAsk.action !== "confirm") return;
-  const dest = (destAsk.value ?? "").trim();
+  const dest = targetPath(destAsk.value ?? "", c.name || "catalog");
   busyId.value = c.id;
   busyKind.value = "export";
-  busyLabel.value = "Building…";
+  busyLabel.value = "Checking…";
   error.value = "";
   try {
-    const ref = await pushAdoptingOrigin(c, provider, dest, setBusy);
+    const existing = await findPushTarget(provider, dest);
+    const others = linkedTo(await cf.listCatalogs());
+    // A missing file cannot be matched by its reference, so go by name there.
+    const owner = others.find(({ row, file }) =>
+      existing !== null
+        ? row.source_ref === existing
+        : row.remote_state === "missing" && dest.toLowerCase().endsWith(`/${file.toLowerCase()}`),
+    )?.row;
+    if (existing !== null || owner) {
+      const res = await ask({
+        title: existing !== null ? "Overwrite the cloud file?" : "File name already in use",
+        message:
+          (existing !== null
+            ? `"${dest}" already exists on ${providerLabel(provider)} and will be replaced.`
+            : `"${dest}" may be the missing cloud file of another library.`) +
+          (owner ? ` The library "${owner.name || "(untitled)"}" is linked to it and would lose its own copy.` : ""),
+        confirmLabel: existing !== null ? "Overwrite" : "Upload anyway",
+        danger: true,
+      });
+      if (res.action !== "confirm") return;
+    }
+    busyLabel.value = "Building…";
+    const ref = await pushAdoptingOrigin(c, provider, dest, setBusy, { overwrite: existing !== null });
+    let unsaved = "";
     try {
       await cf.setSourceRef(c.id, ref);
     } catch {
       try {
         await cf.setSourceRef(c.id, ref); // one retry for a transient blip
       } catch {
-        error.value =
+        unsaved =
           `Uploaded to ${providerLabel(provider)}, but couldn't save the origin. Re-export to the SAME path to avoid a duplicate.`;
       }
     }
     await refresh(); // re-list so the row now shows Sync ↑
+    if (unsaved) error.value = unsaved; // refresh() clears it
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
@@ -509,6 +556,7 @@ function chip(c: CatalogRow): { label: string; icon: string; cls: string } {
 async function onRefreshStatus() {
   checking.value = true;
   try {
+    await refresh({ silent: true }); // judge against current baselines
     await checkRemoteStates(catalogs.value);
     await refresh({ silent: true }); // pull the recorded verdicts back into the rows in place
   } finally {
@@ -517,13 +565,25 @@ async function onRefreshStatus() {
 }
 
 // Persist whichever catalog is open so the next visit reopens it.
-const catalogCloser = () => (openCatalog.value = null);
+// Leaving a workspace: its edits moved the row, so the list must catch up.
+const catalogCloser = () => {
+  openCatalog.value = null;
+  void refresh({ silent: true });
+};
 const openMovieId = ref<string | null>(null);
+
+/** An import is replacing this library: edits made in it now would be lost. */
+function beingReplaced(c: CatalogRow): boolean {
+  if (!transfers[c.id]?.replacing) return false;
+  error.value = `"${c.name || "(untitled)"}" is being replaced by an import — open it once that is done.`;
+  return true;
+}
 
 // Opening a catalog is a history level, so the OS Back button returns here.
 // (Pushed here rather than from the watcher: re-pointing `openCatalog` at a
 // refreshed row, or reopening it from the closer below, must not push.)
 function openLibrary(c: CatalogRow) {
+  if (beingReplaced(c)) return;
   openMovieId.value = null;
   openCatalog.value = c;
   pushView(catalogCloser);
@@ -535,10 +595,13 @@ function openLibrary(c: CatalogRow) {
 function showLibraries(movieId: string | null) {
   const c = openCatalog.value;
   if (!c) return;
-  openCatalog.value = null;
+  catalogCloser();
   pushView(() => {
+    // The current row, not the one from before; none if it was deleted meanwhile.
+    const row = catalogs.value.find((x) => x.id === c.id);
+    if (!row || beingReplaced(row)) return;
     openMovieId.value = movieId; // restore the film that was open, too
-    openCatalog.value = c;
+    openCatalog.value = row;
   });
 }
 

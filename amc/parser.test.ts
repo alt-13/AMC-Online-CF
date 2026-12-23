@@ -2,10 +2,11 @@ import { describe, it, expect } from "vitest";
 import {
   decodeAmcString,
   encodeAmcString,
+  exportVersion,
   parseCatalog,
   serializeCatalog,
 } from "./parser";
-import { HEADERS, type AMCCatalog } from "./types";
+import { HEADER_LEN, HEADERS, type AMCCatalog, type AMCMovie } from "./types";
 
 // Legacy .amc files written by the Delphi desktop app store strings as
 // Windows-1252 (ANSI) bytes, not UTF-8. The codec must round-trip those bytes
@@ -101,6 +102,94 @@ describe("catalog round-trip with a legacy ANSI string", () => {
     const parsed = parseCatalog(bytes);
     expect(parsed.name).toBe("Æther café");
     expect(serializeCatalog(parsed)).toEqual(bytes);
+  });
+});
+
+const film = (over: Partial<AMCMovie> = {}): AMCMovie => ({
+  number: 1, date: 0, dateWatched: 0, userRating: -1, rating: -1, year: -1,
+  length: -1, videoBitrate: -1, audioBitrate: -1, disks: 1, colorTag: 0,
+  checked: false, media: "", mediaType: "", source: "", borrower: "",
+  originalTitle: "Solaris", translatedTitle: "", director: "", producer: "",
+  writer: "", composer: "", country: "", category: "", certification: "",
+  actors: "", url: "", description: "", comments: "", filePath: "",
+  videoFormat: "", audioFormat: "", resolution: "", framerate: "",
+  languages: "", subtitles: "", size: "",
+  picture: { picPath: "", picData: new Uint8Array(0) },
+  customFieldValues: [], extras: [], ...over,
+});
+const library = (version: number, movies: AMCMovie[], over: Partial<AMCCatalog> = {}): AMCCatalog => ({
+  version, name: "", mail: "", site: "", description: "", cfpColumnSettings: "",
+  cfpGuiProperties: "", customFieldDefs: [], movies, ...over,
+});
+
+it("keeps a leading BOM in a string", () => {
+  const bytes = Uint8Array.of(0xef, 0xbb, 0xbf, 0x41);
+  expect(encodeAmcString(decodeAmcString(bytes))).toEqual(bytes);
+});
+
+describe("damaged files", () => {
+  const whole = serializeCatalog(library(42, [film(), film({ number: 2 })]));
+  const oneFilm = serializeCatalog(library(42, [film()])).length;
+
+  it("rejects a file cut anywhere inside a film instead of dropping films", () => {
+    for (let end = oneFilm + 1; end < whole.length; end++) {
+      expect(() => parseCatalog(whole.slice(0, end))).toThrow(/damaged or incomplete/);
+    }
+    expect(parseCatalog(whole).movies).toHaveLength(2);
+  });
+
+  it("gives the same error for a cut header", () => {
+    expect(() => parseCatalog(whole.slice(0, 70))).toThrow(/damaged or incomplete/);
+  });
+});
+
+describe("exportVersion", () => {
+  it.each([35, 40, 41, 42])("keeps v%i for a file straight from the parser", (v) => {
+    const cat = parseCatalog(serializeCatalog(library(v, [film()])));
+    expect(exportVersion(cat)).toBe(v);
+  });
+
+  it.each([31, 33])("upgrades read-only v%i", (v) => {
+    expect(exportVersion(library(v, [film()]))).toBe(42);
+  });
+
+  it.each<[string, Partial<AMCMovie>]>([
+    ["dateWatched", { dateWatched: 40000 }],
+    ["userRating", { userRating: 0 }],
+    ["writer", { writer: "x" }],
+    ["composer", { composer: "x" }],
+    ["certification", { certification: "x" }],
+    ["filePath", { filePath: "x" }],
+    ["extras", { extras: [{
+      checked: true, tag: "", title: "t", category: "", url: "", description: "",
+      comments: "", createdBy: "", picture: { picPath: "", picData: new Uint8Array(0) },
+    }] }],
+  ])("upgrades v4.1 when a film uses %s, and the value survives", (key, over) => {
+    const cat = library(41, [film(), film(over)]);
+    cat.version = exportVersion(cat);
+    const bytes = serializeCatalog(cat);
+    expect(new TextDecoder().decode(bytes.slice(0, HEADER_LEN))).toBe(HEADERS[42]);
+    const back = parseCatalog(bytes).movies[1];
+    expect(back[key as keyof AMCMovie]).toEqual(over[key as keyof AMCMovie]);
+  });
+
+  it("upgrades for a colour tag below v4.1 only", () => {
+    expect(exportVersion(library(40, [film({ colorTag: 3 })]))).toBe(42);
+    expect(exportVersion(library(41, [film({ colorTag: 3 })]))).toBe(41);
+  });
+
+  it("judges custom fields by what each version stores", () => {
+    const def = {
+      tag: "T", name: "N", fieldExt: "", fieldType: "ftList", defaultValue: "", mediaInfo: "",
+      multiValues: false, multiValuesSep: 44, multiValuesRmp: false, multiValuesPatch: false,
+      excludedInScripts: false, guiProperties: "", listValues: ["a"], listAutoAdd: false,
+      listSort: false, listAutoComplete: false, listUseCatalogValues: false,
+    };
+    const films = [film({ customFieldValues: ["a"] })];
+    const at40 = library(40, films, { customFieldDefs: [def] });
+    expect(exportVersion(parseCatalog(serializeCatalog(at40)))).toBe(40);
+    expect(exportVersion(library(35, films, { customFieldDefs: [def] }))).toBe(42);
+    expect(exportVersion(library(40, films, { customFieldDefs: [{ ...def, listSort: true }] }))).toBe(42);
   });
 });
 

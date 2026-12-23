@@ -22,7 +22,8 @@ import { HEADER_LEN, HEADERS } from "./types";
 const te = new TextEncoder();
 // Strict decoder: throws on any byte that isn't well-formed UTF-8, so we can tell
 // clean strings apart from legacy ANSI ones and only pay for escaping when needed.
-const tdStrict = new TextDecoder("utf-8", { fatal: true });
+// ignoreBOM keeps a leading EF BB BF in the text; the default drops those bytes.
+const tdStrict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 // ---------------------------------------------------------------------------
 // String codec — byte-exact for BOTH UTF-8 and legacy non-UTF-8 (ANSI) strings
@@ -172,7 +173,11 @@ class ByteReader {
 
   private need(n: number, what: string): void {
     if (this.pos + n > this.data.length) {
-      throw new RangeError(`EOF reading ${what} (${this.data.length - this.pos}/${n})`);
+      throw new Error(
+        `This .amc file is damaged or incomplete: it breaks off in the middle of a record ` +
+          `(reading ${what} at byte ${this.pos} of ${this.data.length}). ` +
+          `Nothing was imported or changed.`,
+      );
     }
   }
 
@@ -572,16 +577,39 @@ export function parseCatalog(bytes: Uint8Array): AMCCatalog {
   }
 
   // --- Movie records: read until EOF ---
-  while (r.tell() < r.length) {
-    try {
-      catalog.movies.push(readMovie(r, v, catalog.customFieldDefs));
-    } catch (e) {
-      if (e instanceof RangeError) break; // ragged tail — matches Python's EOFError break
-      throw e;
-    }
-  }
+  // Unlike the Python reader, a ragged tail throws: keeping the films read so
+  // far would let a later sync overwrite the good copy with a partial one.
+  while (r.tell() < r.length) catalog.movies.push(readMovie(r, v, catalog.customFieldDefs));
 
   return catalog;
+}
+
+/**
+ * The version to export `cat` as: its own while that format can hold all its
+ * data (so an unedited file stays byte-identical), else 4.2. Mirrors the version
+ * gates above; the "unset" values are what the reader fills in for old files.
+ */
+export function exportVersion(cat: AMCCatalog): number {
+  const v = cat.version;
+  const defs = cat.customFieldDefs;
+  const fits =
+    v >= 35 && // older formats are read-only, see serializeCatalog
+    (v >= 40 || (!defs.length && !cat.cfpColumnSettings && !cat.cfpGuiProperties)) &&
+    (v >= 41 ||
+      (cat.movies.every((m) => m.colorTag === 0) &&
+        defs.every(
+          (d) =>
+            !d.fieldExt && !d.mediaInfo && d.multiValuesSep === 44 &&
+            !d.multiValuesRmp && !d.multiValuesPatch && !d.listAutoAdd &&
+            !d.listSort && !d.listAutoComplete && !d.listUseCatalogValues,
+        ))) &&
+    (v >= 42 ||
+      cat.movies.every(
+        (m) =>
+          m.dateWatched === 0 && m.userRating === -1 && !m.writer && !m.composer &&
+          !m.certification && !m.filePath && !m.extras.length,
+      ));
+  return fits ? v : 42;
 }
 
 export function serializeCatalog(catalog: AMCCatalog): Uint8Array<ArrayBuffer> {
@@ -590,7 +618,8 @@ export function serializeCatalog(catalog: AMCCatalog): Uint8Array<ArrayBuffer> {
   if (!hdr) throw new Error(`Unsupported AMC version: ${v}`);
   // The write path mirrors the Python backend and targets v3.5+ only: it never
   // emits the pre-3.5 ICQ field. Serialising a v3.1/v3.3 catalog would write a
-  // 3.1/3.3 header over a 3.5-shaped body — a corrupt file. Refuse instead.
+  // 3.1/3.3 header over a 3.5-shaped body — a corrupt file. Refuse instead; the
+  // export path upgrades such catalogs first (exportVersion).
   if (v < 35) {
     throw new Error(`Cannot export AMC version ${(v / 10).toFixed(1)} — only 3.5+ is supported for writing`);
   }

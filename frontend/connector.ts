@@ -78,7 +78,16 @@ export interface CloudConnector {
     onCredentials?: (creds: CloudCredentials) => void,
   ): Promise<{ session: unknown; email: string }>;
 
-  /** `.amc` files at `path` ("" = account root); `deep` recurses subfolders. */
+  /**
+   * Bring a session's view of the remote up to date, returning the session to use
+   * from then on. Only for a provider that answers from a snapshot (Mega's account
+   * tree); a REST connector asks the server every time and omits it.
+   */
+  refresh?(session: unknown): Promise<unknown>;
+
+  /** `.amc` files at `path` ("" = account root); `deep` recurses subfolders. A
+   *  path naming a file with `deep` false matches exactly the file pushToPath
+   *  would write. Rejects unless the provider actually answered. */
   listAmc(session: unknown, path: string, deep: boolean): Promise<CloudAmcFile[]>;
 
   /** Stable `<provider>:<locator>` origin key for a file, or null if incomplete. */

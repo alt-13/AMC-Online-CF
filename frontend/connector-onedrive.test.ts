@@ -103,6 +103,30 @@ describe("pushToLocator", () => {
     expect(calls.at(-1)!.url).toBe("https://graph.microsoft.com/v1.0/me/drive/items/ITEM1");
   });
 
+  it("keeps re-reading for a late hash, and gives up on unknown", async () => {
+    vi.useFakeTimers();
+    try {
+      let reads = 0;
+      let hashedAt = 3;
+      fakeFetch((url) => {
+        if (url.includes("createUploadSession")) return json(uploadSession);
+        const bare = { id: "ITEM1", name: "movies.amc", size: 3 };
+        if (url === uploadSession.uploadUrl) return json(bare);
+        return json(++reads < hashedAt ? bare : { ...bare, file: { hashes: { quickXorHash: "late" } } });
+      });
+      const push = async () => {
+        const p = od.pushToLocator(session, "FOLDER1:movies.amc", new Uint8Array(3));
+        await vi.runAllTimersAsync();
+        return p;
+      };
+      expect(await push()).toEqual({ fingerprint: "late", size: 3 });
+      hashedAt = Infinity;
+      expect(await push()).toEqual({ fingerprint: "", size: 3 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("surfaces Graph's own error message", async () => {
     fakeFetch(() => json({ error: { message: "Insufficient permissions" } }, 403));
     await expect(
@@ -175,5 +199,17 @@ describe("sameContent", () => {
     expect(od.sameContent({ fingerprint: "h", size: 5 }, { fingerprint: "h", size: 5 })).toBe(true);
     expect(od.sameContent({ fingerprint: "h", size: 5 }, { fingerprint: "h", size: 6 })).toBe(false);
     expect(od.sameContent({ fingerprint: "", size: 5 }, { fingerprint: "", size: 5 })).toBe(false);
+  });
+});
+
+describe("download failure", () => {
+  it("rejects instead of returning the storage host's error page as the file", async () => {
+    fakeFetch((url) =>
+      url.startsWith("https://graph")
+        ? json({ ...amcItem, "@microsoft.graph.downloadUrl": "https://storage.example/x" })
+        : new Response("expired", { status: 403 }),
+    );
+    const file = { name: "movies.amc", size: 10, fingerprint: "h", node: { id: "ITEM1", parentId: "FOLDER1" } };
+    await expect(od.download(session, file)).rejects.toThrow(/403/);
   });
 });

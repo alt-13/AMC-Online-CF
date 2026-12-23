@@ -82,6 +82,13 @@ describe("oauthConnect", () => {
     expect(await s.request()).toBe("at-rt-2");
   });
 
+  it("spends a single-use refresh token once for simultaneous renewals", async () => {
+    const calls = fakeFetch((form) => json({ access_token: `at-${form.get("refresh_token")}`, refresh_token: "rt-next" }));
+    const s = await oauthConnect(OPTS, { refreshToken: "rt-1" });
+    expect(await Promise.all([s.request(), s.request()])).toEqual(["at-rt-next", "at-rt-next"]);
+    expect(calls).toHaveLength(2); // the login and ONE renewal
+  });
+
   it("falls back to the interactive flow once the refresh token is refused", async () => {
     const calls = fakeFetch(() => json({ error: "invalid_grant" }, 400));
     stubPopupBlocked();
@@ -89,9 +96,22 @@ describe("oauthConnect", () => {
 
     await expect(oauthConnect(OPTS, creds, vi.fn())).rejects.toThrow(/popup was blocked/);
     expect(calls).toHaveLength(1); // the refused refresh, then straight to the popup
-    // Dropped in memory so the rest of the session does not retry it; the stored
-    // blob is left alone, since the failure may have been the network.
+    // Dropped in memory so the rest of the session does not retry it.
     expect(creds.refreshToken).toBe("");
+  });
+
+  it("keeps the refresh token through a transient failure, without a popup", async () => {
+    let reply = () => json({ access_token: "at-1" });
+    fakeFetch(() => reply());
+    stubPopupBlocked();
+    const s = await oauthConnect(OPTS, { refreshToken: "rt" });
+
+    reply = () => new Response("upstream down", { status: 503 });
+    await expect(s.request()).rejects.toThrow(/503/);
+    reply = () => { throw new TypeError("Failed to fetch"); };
+    await expect(s.request()).rejects.toThrow("Failed to fetch");
+    reply = () => json({ access_token: "at-2" });
+    expect(await s.request()).toBe("at-2");
   });
 
   it("goes interactive when there is no stored refresh token at all", async () => {

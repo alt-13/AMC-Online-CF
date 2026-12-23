@@ -169,10 +169,10 @@ All routes except `/api/auth/*` require `Authorization: Bearer <access_token>`.
 | `PUT /api/movies/:id` | patch scalar movie columns |
 | `DELETE /api/movies/:id` | delete movie (+ its R2 posters) |
 | `GET /api/import/existing-blobs` | which content-addressed keys R2 already holds (skip re-upload) |
-| `POST /api/catalog/:id/reimport-begin?cursor=` | replace a catalog's contents in place (paged R2 sweep) |
+| `POST /api/catalog/:id/reimport-begin?rev=&cursor=` | replace a catalog's contents in place (paged R2 sweep), 409 if `content_rev` is no longer `rev`; returns the token its later writes carry (SYNC.md); reads `conflict` until the re-import finishes |
 | `POST /api/catalog/:id/gc-posters?cursor=` | reclaim unreferenced poster blobs, one R2 list page per request |
 | `POST /api/catalog/:id/source-ref` | adopt a cloud origin for a catalog that had none |
-| `POST /api/catalog/:id/sync-state` | record a push outcome (`synced_rev`, hash, fingerprint, size) |
+| `POST /api/catalog/:id/sync-state` | record a push or re-import outcome (`synced_rev`, hash, fingerprint, size), 409 if a later sync or re-import overtook it |
 | `POST /api/catalogs/remote-state` | record a remote-check pass, no download |
 | `GET /api/omdb/key` / `PUT /api/omdb/key` | per-user OMDb key (encrypted at rest) |
 | `GET /api/tmdb/key` / `PUT /api/tmdb/key` | per-user TMDB key (same handling; v3 key or v4 read token) |
@@ -296,8 +296,8 @@ specific file (`/Backups/movies.amc`). The grammar is shared
 **Mega** (`connector-mega.ts` over `browser/mega.ts`): email + password login in
 the browser; the fingerprint MEGAsync demands is computed client-side
 (`mega-fingerprint.ts`) and injected as `attributes.c`; a locator is
-`<folder handle>:<filename>` and `resolveAmcFile` deep-searches by filename as a
-fallback. Tests: `mega-paths.test.ts`, `mega-fingerprint.test.ts`, and the gated
+`<folder handle>:<filename>` and with "search subfolders" ticked `resolveAmcFile` also
+searches the whole account by filename. Tests: `mega-paths.test.ts`, `mega-fingerprint.test.ts`, and the gated
 `mega.integration.test.ts`.
 
 **Google Drive** (`connector-drive.ts`): plain REST, no SDK. Auth is the same

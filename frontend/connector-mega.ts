@@ -10,6 +10,7 @@ import {
   uploadToMega,
   downloadFromMega,
   ensureFolderAt,
+  folderAt,
   folderByHandle,
   listAmcFiles,
   resolveAmcFile,
@@ -41,9 +42,8 @@ function toFile(node: MegaFile): CloudAmcFile {
   };
 }
 
-/** The file named `name` directly inside the folder with handle `handle`. */
-function fileInFolder(storage: Storage, handle: string, name: string): MegaFile | null {
-  const folder = folderByHandle(storage, handle);
+/** The file named `name` directly inside `folder`. */
+function fileInFolder(folder: MegaFile | null, name: string): MegaFile | null {
   if (!folder) return null;
   return (
     ((folder.children ?? []) as MegaFile[]).find((f) => !f.directory && f.name === name) ?? null
@@ -60,11 +60,28 @@ export const megaConnector: CloudConnector = {
     return { session, email };
   },
 
+  // A second Storage on the same login. megajs keeps the first one's tree current
+  // through a long poll, but that lags and stops for good on an error, and
+  // calling reload() on it neither drops deleted nodes nor avoids registering a
+  // second set of update handlers.
+  async refresh(session) {
+    const old = asStorage(session);
+    const json = old.toJSON();
+    const next = Storage.fromJSON({ ...json, options: { ...json.options, keepalive: false } });
+    next.RSAPrivateKey = old.RSAPrivateKey;
+    await next.reload(true);
+    next.status = "ready"; // fromJSON leaves it "closed", which upload/find refuse
+    return next;
+  },
+
   async listAmc(session, path, deep) {
     const storage = asStorage(session);
-    const { filename } = splitAmcPath(path);
+    const { segments, filename } = splitAmcPath(path);
     if (filename) {
-      const node = resolveAmcFile(storage, path);
+      // resolveAmcFile falls back to searching the whole account.
+      const node = deep
+        ? resolveAmcFile(storage, path)
+        : fileInFolder(folderAt(storage, segments), filename);
       return node ? [toFile(node)] : [];
     }
     return listAmcFiles(storage, path, deep).map(toFile);
@@ -78,7 +95,7 @@ export const megaConnector: CloudConnector = {
 
   async resolveLocator(session, locator) {
     const { handle, name } = splitLocator(locator);
-    const node = fileInFolder(asStorage(session), handle, name);
+    const node = fileInFolder(folderByHandle(asStorage(session), handle), name);
     return node ? toFile(node) : null;
   },
 

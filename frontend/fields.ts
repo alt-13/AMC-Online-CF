@@ -144,6 +144,14 @@ export function parseCustom(row: Pick<MovieRow, "custom_values">): Record<string
   }
 }
 
+/** An ftBoolean custom value, read the way the desktop app reads it
+ *  (movieclass.pas ConvertFieldValue): "", "0" and "False" are false, anything
+ *  else is true. */
+export const customBool = (v: string | undefined): boolean =>
+  !!v && v !== "0" && v.toLowerCase() !== "false";
+/** …and as the desktop writes it: an unticked box is stored EMPTY, not "False". */
+export const customBoolValue = (on: boolean): string => (on ? "True" : "");
+
 // --- ratings + watchlist ----------------------------------------------------
 
 /** Which OMDb rating a fetch writes into the Rating field. Every source is

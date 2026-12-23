@@ -65,8 +65,14 @@ import { cf, omdb, type MovieRow } from "./api";
 import { findDuplicate } from "./fields";
 import { parseBulkList, bestMatch } from "./bulk";
 
-const props = defineProps<{ catalogId: string; movies: MovieRow[]; duplicateField: string }>();
-const emit = defineEmits<{ (e: "close"): void; (e: "changed", contentRev?: number): void }>();
+const props = defineProps<{
+  catalogId: string;
+  movies: MovieRow[];
+  duplicateField: string;
+  // A callback prop, not an emit: the run goes on after an unmount (see MovieDetail).
+  onChanged: (contentRev?: number) => void;
+}>();
+const emit = defineEmits<{ (e: "close"): void }>();
 
 const text = ref("");
 const lines = computed(() => parseBulkList(text.value));
@@ -144,7 +150,7 @@ async function start() {
     }
   }
   running.value = stopping.value = false;
-  if (added.value) emit("changed", rev);
+  if (added.value) props.onChanged(rev);
 }
 
 function retry() {

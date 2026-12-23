@@ -124,15 +124,16 @@ export async function verifyJwt(
   if (parts.length !== 3) return null;
   const [h, p, s] = parts;
   const key = await hmacKey(secret);
-  const ok = await crypto.subtle.verify("HMAC", key, bytesFromB64url(s), te.encode(`${h}.${p}`));
-  if (!ok) return null;
-  let payload: JwtPayload;
+  let payload: JwtPayload | null;
   try {
+    // bytesFromB64url throws on malformed base64 — a bad token, not a 500.
+    const ok = await crypto.subtle.verify("HMAC", key, bytesFromB64url(s), te.encode(`${h}.${p}`));
+    if (!ok) return null;
     payload = JSON.parse(new TextDecoder().decode(bytesFromB64url(p)));
   } catch {
     return null;
   }
-  if (payload.type !== expectedType) return null;
+  if (payload?.type !== expectedType) return null;
   if (typeof payload.exp !== "number" || payload.exp < nowSec) return null;
   return payload;
 }

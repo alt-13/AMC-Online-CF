@@ -16,6 +16,9 @@ export interface TransferState {
   phase: string;
   done: number;
   total: number;
+  /** The library's contents are being replaced or deleted by an import, so an
+   *  edit made now would be lost. A push does not set this: edits are safe there. */
+  replacing?: boolean;
 }
 
 export type SyncStatus =

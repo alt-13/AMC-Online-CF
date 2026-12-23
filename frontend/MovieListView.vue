@@ -226,8 +226,8 @@
         :settings="settings"
         :siblings="movies"
         @back="requestClose"
-        @deleted="onDeleted"
-        @changed="refresh"
+        :on-deleted="onDeleted"
+        :on-changed="refresh"
         @live="applyLive"
         @open-settings="settingsOpen = true"
       />
@@ -242,7 +242,7 @@
       v-if="settingsOpen"
       :defs="defs"
       @close="settingsOpen = false"
-      @saved="settings = $event"
+      @saved="onSettings"
     />
     <OmdbDialog
       v-if="omdbOpen"
@@ -256,18 +256,14 @@
       :movies="movies"
       :duplicate-field="settings.duplicate_field"
       @close="bulkOpen = false"
-      @changed="(rev) => refresh(rev)"
+      :on-changed="refresh"
     />
 
-    <!-- The compare step needs the local rows; `movies` is already loaded here,
-         so mounting it costs nothing extra (unlike the catalogs list, which
-         fetches them only on demand). -->
     <ConflictDialog
-      v-if="conflictOpen"
-      :catalog="liveCatalog"
-      :local-movies="movies"
-      @close="conflictOpen = false"
-      @resolved="conflictOpen = false; emit('changed')"
+      v-if="conflictRow"
+      :catalog="conflictRow"
+      @close="onConflictDone"
+      :on-resolved="onConflictDone"
     />
 
     <ConfirmDialog
@@ -323,19 +319,26 @@ import { transfers, syncCatalogToOrigin, RemoteMovedError } from "./cloud";
 // `initialMovieId`: which film to reopen — set when the parent restores this
 // workspace from history (Back out of the libraries), so the selection the user
 // left behind comes back with it.
-const props = defineProps<{ catalog: CatalogRow; initialMovieId?: string | null }>();
+const props = defineProps<{
+  catalog: CatalogRow;
+  initialMovieId?: string | null;
+  // Lets the parent (CatalogsView) re-point `openCatalog` at a fresh row —
+  // synced_rev only ever arrives on the prop, so without this the sync button
+  // would stay visible after a successful push. A callback prop, not an emit:
+  // Vue drops an emit from an unmounted component (see refresh).
+  onChanged: () => void;
+}>();
 const emit = defineEmits<{
   // Carries the open film, so Back out of the libraries restores the selection.
   (e: "libraries", movieId: string | null): void;
-  // The catalog's new revision, so the parent (CatalogsView) can re-point
-  // `openCatalog` at a fresh row — synced_rev only ever arrives on the prop,
-  // so without this the sync button would stay visible after a successful push.
-  (e: "changed", contentRev?: number): void;
 }>();
 
 const movies = ref<MovieRow[]>([]);
 const defs = ref<CustomFieldDefRow[]>([]);
 const settings = ref<AppSettings>(structuredClone(DEFAULT_SETTINGS));
+// False while `settings` holds the defaults because the stored ones could not be
+// read. A save replaces the whole blob, so it must not happen in that state.
+const settingsLoaded = ref(false);
 const loading = ref(true);
 const error = ref("");
 const selectedId = ref<string | null>(null);
@@ -387,20 +390,44 @@ const syncButton = computed(() => {
 });
 
 const syncError = ref("");
-const conflictOpen = ref(false);
+/** The row the open conflict dialog works on; null = closed. */
+const conflictRow = ref<CatalogRow | null>(null);
 
 async function onSyncClick() {
   const s = deriveStatus(liveCatalog.value, transfers[props.catalog.id]);
   // Never push blind: a moved remote goes to the dialog, so the push's own
   // refusal can never surface as a dead button.
-  if (s.kind === "conflict") { conflictOpen.value = true; return; }
+  if (s.kind === "conflict") { conflictRow.value = liveCatalog.value; return; }
   syncError.value = "";
   try {
     await syncCatalogToOrigin(liveCatalog.value);
-    emit("changed"); // let the parent reload the catalog row (synced_rev moved)
+    props.onChanged(); // let the parent reload the catalog row (synced_rev moved)
   } catch (e) {
-    if (e instanceof RemoteMovedError) { conflictOpen.value = true; return; }
+    if (e instanceof RemoteMovedError) {
+      // The push itself found the remote moved, so the row in hand predates
+      // that verdict: give the dialog a fresh one.
+      conflictRow.value = await cf.catalogInfo(props.catalog.id).catch(() => liveCatalog.value);
+      return;
+    }
     syncError.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+/** The conflict dialog closed. "Take remote" replaced every row under a new id
+ *  (and may have failed halfway, after the old rows were dropped), so reload
+ *  whichever way it ended; after "Push mine" the ids match and nothing moves. */
+async function onConflictDone() {
+  if (unmounted) return props.onChanged();
+  conflictRow.value = null;
+  rowsReplaced = true;
+  props.onChanged();
+  const gen = ++defsGen;
+  try {
+    const info = await cf.catalogInfo(props.catalog.id);
+    if (gen === defsGen) defs.value = info.custom_field_defs;
+    await refresh(info.content_rev);
+  } catch (e) {
+    error.value = `Couldn't reload the library: ${e instanceof Error ? e.message : String(e)}`;
   }
 }
 
@@ -560,15 +587,28 @@ const searchField = computed(() => settings.value.search_field);
 const scopeGroups = computed(() => searchScopes(defs.value));
 const activeScopeLabel = computed(() => scopeLabel(defs.value, searchField.value));
 
+const SETTINGS_NOT_LOADED =
+  "Couldn't load your settings — showing the defaults. Changes here are not saved.";
+
+/** Adopt settings that really came from the server. */
+function onSettings(s: AppSettings) {
+  settings.value = s;
+  settingsLoaded.value = true;
+  if (error.value === SETTINGS_NOT_LOADED) error.value = "";
+}
+
 async function pickScope(value: string) {
   scopeOpen.value = false;
   if (settings.value.search_field === value) return;
   settings.value = { ...settings.value, search_field: value };
   // Persist like the self-hosted control; searching still works in-memory if it fails.
   try {
+    if (!settingsLoaded.value) {
+      onSettings({ ...((await settingsApi.get()) as AppSettings), search_field: value });
+    }
     await settingsApi.save(settings.value);
   } catch {
-    /* non-critical */
+    if (!settingsLoaded.value) error.value = SETTINGS_NOT_LOADED;
   }
 }
 
@@ -655,24 +695,38 @@ onMounted(async () => {
   }
   document.addEventListener("click", onDocClick);
 });
+let unmounted = false;
 onBeforeUnmount(() => {
+  unmounted = true;
   document.removeEventListener("click", onDocClick);
   dropView(detailCloser); // don't leak a closer if we unmount with detail open
   objectUrls.forEach((u) => URL.revokeObjectURL(u));
 });
 
+// Only the newest list / field-definition response may land: an older one can
+// still carry the rows a "Take remote" has replaced.
+let listGen = 0;
+let defsGen = 0;
+let rowsReplaced = false;
+
 async function load() {
   loading.value = true;
   error.value = "";
+  const gen = ++listGen;
+  const dGen = ++defsGen;
   try {
     const [info, list, s] = await Promise.all([
       cf.catalogInfo(props.catalog.id),
       cf.listMovies(props.catalog.id),
-      settingsApi.get().catch(() => structuredClone(DEFAULT_SETTINGS)),
+      settingsApi.get().catch(() => null),
     ]);
-    defs.value = info.custom_field_defs;
-    settings.value = s;
-    movies.value = list;
+    // Already set when the user saved settings before this response arrived.
+    if (!settingsLoaded.value) {
+      if (s) onSettings(s as AppSettings);
+      else error.value = SETTINGS_NOT_LOADED;
+    }
+    if (dGen === defsGen) defs.value = info.custom_field_defs;
+    if (gen === listGen) movies.value = list;
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
@@ -694,8 +748,25 @@ function applyLive(patch: Partial<MovieRow> & { id: string }) {
 }
 
 async function refresh(contentRevFromMutation?: number) {
+  // A change that finished after the workspace was closed: the libraries list
+  // was reloaded before it and would still call the library synced.
+  if (unmounted) return props.onChanged();
   if (typeof contentRevFromMutation === "number") contentRev.value = contentRevFromMutation;
-  movies.value = await cf.listMovies(props.catalog.id);
+  const gen = ++listGen;
+  const list = await cf.listMovies(props.catalog.id);
+  if (gen !== listGen || unmounted) return;
+  movies.value = list;
+  if (rowsReplaced) {
+    rowsReplaced = false;
+    // The open film's id is gone: drop its edits (there is nothing to save them
+    // to) so the Back below closes instead of prompting.
+    if (selectedId.value && !list.some((mv) => mv.id === selectedId.value)) {
+      livePatch = null;
+      detailRef.value?.discard();
+      goBack();
+      return;
+    }
+  }
   if (livePatch && detailRef.value?.dirty) {
     const row = movies.value.find((mv) => mv.id === livePatch!.id);
     if (row) Object.assign(row, livePatch);
@@ -718,6 +789,7 @@ const detailCloser = () => {
   selectedId.value = null;
 };
 function openDetail(id: string) {
+  if (unmounted) return; // after a slow create or load: nothing would pop the entry
   const wasOpen = selectedId.value !== null;
   selectedId.value = id;
   if (!wasOpen) pushView(detailCloser); // one level whether or not you switch rows
@@ -785,7 +857,8 @@ async function doCreate(patch: Partial<MovieRow>, posterUrl: string) {
       }
     }
     await refresh(rev);
-    openDetail(created.id); // jump straight into the editor
+    // Guarded here, not before the create: edits typed while it ran count too.
+    guard(() => openDetail(created.id)); // jump straight into the editor
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
@@ -793,11 +866,12 @@ async function doCreate(patch: Partial<MovieRow>, posterUrl: string) {
   }
 }
 
-function onDeleted(deletedContentRev?: number) {
+function onDeleted(id: string, deletedContentRev?: number) {
+  void refresh(deletedContentRev);
+  if (unmounted || selectedId.value !== id) return; // closed or switched while deleting
   // The movie is gone; clear any dirty flag so the Back below closes cleanly
   // instead of the guard re-prompting for edits that no longer have a target.
   detailRef.value?.discard();
-  void refresh(deletedContentRev);
   goBack(); // pops the detail history level and closes it
 }
 </script>

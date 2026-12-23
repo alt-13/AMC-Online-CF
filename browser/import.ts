@@ -47,8 +47,9 @@ export interface ImportOptions {
    */
   sourceRef?: string | null;
   /**
-   * Name to use when the .amc has no internal catalog name (most files don't) —
+   * Name to show when the .amc has no internal catalog name (most files don't) —
    * typically the source filename, so the library shows "Filme" not "(untitled)".
+   * Display only: an export writes the file's own (empty) name back.
    */
   fallbackName?: string;
   /**
@@ -66,7 +67,7 @@ export interface ImportOptions {
   catalogId?: string;
   /**
    * Re-import INTO this existing catalog instead of creating a new one. The
-   * catalog id, its source_ref and its sync bookkeeping survive, and — because
+   * catalog id and its source_ref survive, and — because
    * the R2 prefix is unchanged — the blob dedup probe skips re-uploading every
    * poster whose bytes are already there.
    *
@@ -74,6 +75,13 @@ export interface ImportOptions {
    * catalog's only other copy may be the .amc on the cloud. Retry instead.
    */
   reimportInto?: string;
+  /** Re-import only: the content_rev the user agreed to discard. The Worker
+   *  answers 409 and drops nothing when the catalog has moved past it. */
+  agreedRev?: number;
+  /** Called once every row is in, with what the sync state must then record. The
+   *  revision counts this import's own writes only, so an edit made elsewhere
+   *  while it ran stays pending. */
+  onCommitted?: (s: { synced_rev: number; reimport?: number }) => void;
 }
 
 function headers(o: ImportOptions, extra: Record<string, string> = {}): HeadersInit {
@@ -157,6 +165,16 @@ async function existingBlobKeys(send: AuthedFetch, catalogId: string): Promise<S
   }
 }
 
+/** Fail an import step, keeping the 409 of a re-import that a newer one overtook
+ *  readable. */
+function stepFailed(step: string, res: Response): Error {
+  return new Error(
+    res.status === 409
+      ? "Another re-import of this library was started, probably on another device, so this one was stopped."
+      : `${step} failed (${res.status})`,
+  );
+}
+
 /**
  * Parse an .amc file and import it. Returns the new catalog id.
  * `file` is a File/Blob from an <input type="file"> or drag-and-drop.
@@ -198,11 +216,8 @@ export async function importAmcFile(file: Blob, opts: ImportOptions): Promise<st
     );
     const { rows, posterJobs } = (job as { result: ImportJobResult }).result;
 
-    // Most .amc files carry no internal catalog name — fall back to the source
-    // filename so the library shows something meaningful, not "(untitled)".
-    if (!rows.catalog.name.trim() && opts.fallbackName?.trim()) {
-      rows.catalog.name = opts.fallbackName.trim();
-    }
+    // Kept apart from `name`, which must reach the export unchanged.
+    rows.catalog.display_name = opts.fallbackName?.trim() ?? "";
 
     // Drop posters R2 already holds. On a re-import where a few movies changed
     // this removes almost all of the poster traffic. Skipped for a brand-new
@@ -216,17 +231,23 @@ export async function importAmcFile(file: Blob, opts: ImportOptions): Promise<st
     await uploadPosters(send, toUpload, opts.onProgress);
 
     // 1. Create the catalog + custom field definitions — or, for a re-import,
-    //    clear the existing catalog's contents and keep the row.
+    //    clear the existing catalog's contents, then give the kept row the new
+    //    file's header before any of its movies go in.
+    let token: number | undefined; // sent along with every later write of a re-import
     if (reimport) {
       // Bounded per request: the route clears a few R2 pages and hands back a
       // cursor, so loop it until the stale (non-blob) objects are gone.
-      await sweepAll(send, `/api/catalog/${encodeURIComponent(catalogId)}/reimport-begin`);
+      const rev = opts.agreedRev === undefined ? "" : `?rev=${opts.agreedRev}`;
+      const begun = await sweepAll<{ next?: string | null; reimport?: number }>(
+        send, `/api/catalog/${encodeURIComponent(catalogId)}/reimport-begin${rev}`,
+      );
+      token = begun?.reimport;
       const defs = await send(
         "/api/import/custom-field-defs",
-        { method: "POST", body: JSON.stringify({ catalogId, customFieldDefs: rows.customFieldDefs }) },
+        { method: "POST", body: JSON.stringify({ catalogId, catalog: rows.catalog, customFieldDefs: rows.customFieldDefs, reimport: token }) },
         { "content-type": "application/json" },
       );
-      if (!defs.ok) throw new Error(`custom field defs failed (${defs.status})`);
+      if (!defs.ok) throw stepFailed("custom field defs", defs);
     } else {
       const created = await send(
         "/api/import/catalog",
@@ -247,17 +268,22 @@ export async function importAmcFile(file: Blob, opts: ImportOptions): Promise<st
       extrasByMovie.set(e.movie_id, list);
     }
 
+    const tokenParam = token === undefined ? "" : `&reimport=${token}`;
+    let committedRev = token === undefined ? 0 : token + 1;
     for (let i = 0; i < rows.movies.length; i += chunkSize) {
       const movies = rows.movies.slice(i, i + chunkSize);
       const extras = movies.flatMap((mv) => extrasByMovie.get(mv.id) ?? []);
       const res = await send(
-        `/api/import/movies?catalogId=${encodeURIComponent(catalogId)}`,
+        `/api/import/movies?catalogId=${encodeURIComponent(catalogId)}${tokenParam}`,
         { method: "POST", body: JSON.stringify({ movies, extras }) },
         { "content-type": "application/json" },
       );
-      if (!res.ok) throw new Error(`movie chunk ${i} failed (${res.status})`);
+      if (!res.ok) throw stepFailed(`movie chunk ${i}`, res);
+      committedRev++;
       opts.onProgress?.(Math.min(i + chunkSize, rows.movies.length), rows.movies.length, "rows");
     }
+
+    opts.onCommitted?.({ synced_rev: committedRev, reimport: token });
 
     // 3. For a cloud re-pull that created a NEW catalog, drop older copies of
     //    the same source now that the fresh one is fully committed. A re-import

@@ -31,7 +31,9 @@ export async function sweepAll<T extends { next?: string | null }>(
     const sep = path.includes("?") ? "&" : "?";
     const qs = cursor ? `${sep}cursor=${encodeURIComponent(cursor)}` : "";
     const res = await send(`${path}${qs}`, { method });
-    if (!res.ok) throw new Error(`${method} ${path} -> ${res.status}`);
+    if (!res.ok) {
+      throw Object.assign(new Error(`${method} ${path} -> ${res.status}`), { status: res.status });
+    }
     // 204 is what these routes returned before they were paged; treat it as
     // "done, nothing more to sweep" so an older Worker still works.
     const body = res.status === 204 ? ({} as T) : ((await res.json().catch(() => ({}))) as T);
