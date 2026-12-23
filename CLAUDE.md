@@ -445,3 +445,17 @@ implementations the TS port mirrors live in the
 | TMoviePicture | `movieclass.pas` lines 2776–2830 *(monorepo)* |
 | TMovieExtra / TMovieExtras | `movieclass.pas` lines 3041–3429 *(monorepo)* |
 | AMC field constants | `original/amc_sources/Movie Catalog/fields.pas` *(monorepo)* |
+
+## Agent skills
+
+### Issue tracker
+
+Issues are tracked in GitHub Issues (`alt-13/AMC-Online-CF`, via `gh`). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five triage labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` + `docs/adr/` at the repo root, created lazily. See `docs/agents/domain.md`.
