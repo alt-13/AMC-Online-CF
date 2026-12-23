@@ -78,7 +78,9 @@ Sessions are shared per provider and counted (`openSession` in `cloud.ts`): clos
 only the hold you opened, never the panel's. A joined session that turns out dead
 is replaced once from the stored credential; a refresh token is dropped only when
 the provider rejects the grant. A provider answering from a snapshot
-(Mega's tree) implements `CloudConnector.refresh`.
+(Mega's tree) implements `CloudConnector.refresh`. Mega's listing itself may be
+outdated: `loadTree` in `browser/mega.ts` applies the changes Mega sends
+separately before anything is looked up. Never call megajs's `reload()` directly.
 
 An import that replaces a library locks it (`TransferState.replacing`: it cannot
 be opened) and re-checks `content_rev` after the download, aborting if it moved.

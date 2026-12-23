@@ -66,9 +66,103 @@ export interface MegaCredentials {
 /** Log in and wait until the account tree is ready. Do this in the browser;
  *  never send the password to the Worker. */
 export async function loginToMega(creds: MegaCredentials): Promise<Storage> {
-  const storage = new Storage({ email: creds.email, password: creds.password });
+  const storage = new Storage({
+    email: creds.email, password: creds.password, autoload: false, keepalive: false,
+  });
   await storage.ready;
+  await loadTree(storage, true);
   return storage;
+}
+
+/** A node as Mega sends it, and the change events ("action packets") we apply. */
+interface RawNode { h: string; p?: string }
+interface Packet { a: string; n?: string; at?: string; ts?: number; t?: { f?: RawNode[] } }
+
+/** The megajs internals loadTree needs; its types declare none of them. */
+interface Internals {
+  api: {
+    keepalive: boolean;
+    gateway: string;
+    sid: string;
+    fetch(url: string, init: RequestInit): Promise<Response>;
+    pull(sn: string): void;
+  };
+  files: Record<string, MegaFile | undefined>;
+  _importFile(f: RawNode): MegaFile;
+}
+
+/**
+ * Load the account tree as it is NOW. The listing alone may be an old snapshot:
+ * Mega sends what changed since as separate events, which megajs does not wait
+ * for (qgustavor/mega#272), so a replaced file still resolved to its deleted
+ * predecessor. Rejects rather than leave a stale tree behind.
+ *
+ * `live` keeps the tree updated afterwards through megajs's own long poll.
+ */
+export async function loadTree(storage: Storage, live = false): Promise<void> {
+  const s = storage as unknown as Internals;
+  const { api } = s;
+  const pull = api.pull;
+  // With keepalive on, megajs hands the snapshot's sequence number to pull().
+  let sn: string | undefined;
+  api.pull = (first) => { sn = first; };
+  api.keepalive = true;
+  try {
+    await storage.reload(true);
+  } finally {
+    api.pull = pull;
+    api.keepalive = live;
+  }
+
+  for (let busy = 0; ; ) {
+    if (!sn) throw new Error("Mega did not say how current its file list is — please try again");
+    const query = new URLSearchParams({ sn, ssl: "1", sid: api.sid });
+    const res = await api.fetch(`${api.gateway}sc?${query}`, {
+      method: "POST",
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!res.ok) throw new Error(`Mega's file list could not be updated (HTTP ${res.status})`);
+    const reply = (await res.json()) as number | { a?: Packet[]; sn?: string; w?: string };
+    if (typeof reply === "number") {
+      if (reply !== -3 || ++busy > 4) throw new Error(`Mega's file list could not be updated (error ${reply})`);
+      await new Promise((r) => setTimeout(r, 500 * 2 ** busy)); // -3 = try again
+      continue;
+    }
+    for (const p of reply.a ?? []) applyPacket(s, p);
+    if (reply.sn) sn = reply.sn;
+    if (reply.w) break; // "wait here for news": nothing is pending any more
+    if (!reply.sn) throw new Error("Mega's file list could not be updated (unexpected reply)");
+  }
+  if (live) api.pull(sn);
+}
+
+/** Not megajs's own handler: that one throws on a deletion of a node it does not
+ *  know, which a snapshot newer than the event produces. */
+function applyPacket(s: Internals, p: Packet): void {
+  const detach = (node: MegaFile) => {
+    const siblings = node.parent?.children as MegaFile[] | undefined;
+    const i = siblings?.indexOf(node) ?? -1;
+    if (i >= 0) siblings!.splice(i, 1);
+  };
+  const known = p.n ? s.files[p.n] : undefined;
+  if (p.a === "d" && known) {
+    detach(known); // stays in `files`: a move is a deletion followed by a "t"
+  } else if (p.a === "u" && known && p.at) {
+    if (p.ts) known.timestamp = p.ts;
+    known.decryptAttributes(p.at);
+  } else if (p.a === "t") {
+    for (const f of p.t?.f ?? []) {
+      const parent = f.p ? s.files[f.p] : undefined;
+      const node = s.files[f.h];
+      if (node) {
+        detach(node);
+        node.parent = parent as typeof node.parent;
+        (parent?.children as MegaFile[] | undefined)?.push(node);
+      } else if (!parent || parent.directory) { // under a file it is an old version
+        s._importFile(f);
+      }
+    }
+  }
 }
 
 // Anything we can upload into: the account (uploads to root) or a folder node.

@@ -7,6 +7,7 @@ import { Storage, File as MegaFile } from "megajs";
 import { isAmcName, splitAmcPath } from "../browser/cloudpath";
 import {
   loginToMega,
+  loadTree,
   uploadToMega,
   downloadFromMega,
   ensureFolderAt,
@@ -69,7 +70,7 @@ export const megaConnector: CloudConnector = {
     const json = old.toJSON();
     const next = Storage.fromJSON({ ...json, options: { ...json.options, keepalive: false } });
     next.RSAPrivateKey = old.RSAPrivateKey;
-    await next.reload(true);
+    await loadTree(next);
     next.status = "ready"; // fromJSON leaves it "closed", which upload/find refuse
     return next;
   },
