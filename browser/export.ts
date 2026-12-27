@@ -63,10 +63,13 @@ function requester(o: ExportOptions): AuthedFetch {
 
 /** Rebuild an .amc file for `catalogId`, returning both the Blob and the
  *  content_rev its bundle was read at. Shared by exportAmcFile (download path,
- *  rev discarded) and buildAmcFile (push path, rev recorded as synced_rev). */
+ *  rev discarded) and buildAmcFile (push path, rev recorded as synced_rev).
+ *  `wholeOnly` refuses rows that may be incomplete; a push leaves it off because
+ *  syncCatalogToOrigin makes its own checks and lets edits stay pending. */
 async function buildInternal(
   catalogId: string,
   opts: ExportOptions,
+  wholeOnly = false,
 ): Promise<{ blob: Blob; contentRev: number }> {
   const send = requester(opts);
   const pageSize = opts.pageSize ?? 500;
@@ -81,7 +84,7 @@ async function buildInternal(
   // Meta first — it tells us how many pages there are. Then every movie and
   // extra page at once: the Worker used to loop these serially inside a single
   // request, which cost a round-trip per 500 rows in sequence.
-  const meta = await jget<{
+  type Meta = {
     catalog: CatalogRow;
     customFieldDefs: CustomFieldDefRow[];
     movieCount: number;
@@ -90,7 +93,15 @@ async function buildInternal(
     // synced_rev, so an edit made during a multi-minute upload stays pending
     // instead of being silently marked synced.
     content_rev: number;
-  }>("part=meta");
+  };
+  const meta = await jget<Meta>("part=meta");
+  // '' marks an unfinished re-import; null is a healthy, never synced library.
+  if (wholeOnly && meta.catalog.content_hash === "") {
+    throw new Error(
+      "A re-import of this library has not finished, so films may be missing - nothing was exported. " +
+      'If it is still running, let it finish. Otherwise choose "Resolve…" and then "Take remote". Then export again.',
+    );
+  }
 
   const pageOffsets = (count: number): number[] =>
     Array.from({ length: Math.ceil(count / pageSize) }, (_, i) => i * pageSize);
@@ -101,6 +112,11 @@ async function buildInternal(
     Promise.all(pageOffsets(meta.extraCount).map((offset) =>
       jget<ExtraRow[]>(`part=extras&limit=${pageSize}&offset=${offset}`))),
   ]);
+
+  // A re-import (or any edit) between the pages can mix old and new rows.
+  if (wholeOnly && (await jget<Meta>("part=meta")).content_rev !== meta.content_rev) {
+    throw new Error("This library changed while it was being read - nothing was exported. Please export again.");
+  }
 
   const bundle: ExportBundle = {
     catalog: meta.catalog,
@@ -183,9 +199,10 @@ async function buildInternal(
   };
 }
 
-/** Rebuild an .amc file for `catalogId` and return it as a Blob for download. */
+/** Rebuild an .amc file for `catalogId` and return it as a Blob for download.
+ *  Throws rather than return a file that may be missing films. */
 export async function exportAmcFile(catalogId: string, opts: ExportOptions): Promise<Blob> {
-  return (await buildInternal(catalogId, opts)).blob;
+  return (await buildInternal(catalogId, opts, true)).blob;
 }
 
 /** The built `.amc` plus the revision its bundle was read at. The push path

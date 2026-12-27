@@ -9,7 +9,7 @@ import worker from "./index";
 import { createAccessToken, hashPassword } from "./auth";
 import type { Env } from "./db";
 import { importAmcFile, type AuthedFetch } from "../browser/import";
-import { exportAmcFile } from "../browser/export";
+import { buildAmcFile, exportAmcFile } from "../browser/export";
 import { parseCatalog, serializeCatalog } from "../amc/parser";
 import { deriveStatus } from "../frontend/syncstatus";
 import { MAX_INT32, type AMCCatalog, type AMCMovie } from "../amc/types";
@@ -115,8 +115,11 @@ const library = (movies: AMCMovie[], over: Partial<AMCCatalog> = {}): AMCCatalog
 const amc = (c: AMCCatalog) => serializeCatalog(c);
 const importBytes = (bytes: Uint8Array, over = {}) =>
   importAmcFile(new Blob([bytes as BlobPart]), { tenantId: T, fetcher: send, ...over });
+/** The stored rows as a file, also while a re-import's sync state is not recorded yet. */
 const exported = async (id: string, pageSize?: number) =>
-  new Uint8Array(await (await exportAmcFile(id, { tenantId: T, fetcher: send, pageSize })).arrayBuffer());
+  (await buildAmcFile(id, { tenantId: T, fetcher: send, pageSize })).bytes;
+const downloaded = async (id: string, fetcher = send, pageSize?: number) =>
+  new Uint8Array(await (await exportAmcFile(id, { tenantId: T, fetcher, pageSize })).arrayBuffer());
 const listed = async (id: string) => (await api("/api/catalogs")).find((c: { id: string }) => c.id === id);
 const movies = async (id: string) => (await api(`/api/catalog/${id}/movies`)).movies;
 
@@ -281,6 +284,47 @@ describe("re-import", () => {
     return send(p, ...rest);
   };
   const three = (t: string) => library([film(1, `${t}1`), film(2, `${t}2`), film(3, `${t}3`)]);
+
+  describe("downloading the library", () => {
+    it("is refused after a re-import that failed halfway, until one finishes", async () => {
+      const id = await synced(library([film(1, "A")]));
+      const next = amc(three("B"));
+      const fetcher = before("/api/import/movies", 2, async () => { failOn = "/api/import/movies"; });
+      await expect(importBytes(next, { reimportInto: id, chunkSize: 1, fetcher })).rejects.toThrow();
+      failOn = null;
+      expect(await titles(id)).toEqual(["B1"]); // what the file would have held
+      await expect(downloaded(id)).rejects.toThrow(/re-import of this library has not finished.*"Resolve…" and then "Take remote"/);
+
+      let done = {};
+      await importBytes(next, { reimportInto: id, onCommitted: (s: object) => { done = s; } });
+      expect((await state(id, done)).status).toBe(200);
+      expect(await downloaded(id)).toEqual(next);
+    });
+
+    it.each(["a finished", "a failed"])("is refused when %s re-import ran between its pages", async (kind) => {
+      const id = await synced(three("A"));
+      const reimport = async () => {
+        let done = {};
+        if (kind === "a failed") failOn = "/api/import/movies";
+        await importBytes(amc(three("B")), { reimportInto: id, onCommitted: (s: object) => { done = s; } })
+          .then(() => state(id, done), () => {});
+      };
+      // Request 1 is the meta, 2 the first page of films.
+      const fetcher = before(`/api/catalog/${id}/export`, 3, reimport);
+      await expect(downloaded(id, fetcher, 1)).rejects.toThrow(/changed while it was being read/);
+    });
+
+    it("works for a healthy one: never synced, edited, synced", async () => {
+      const source = amc(library([film(1, "A")]));
+      const id = await importBytes(source);
+      expect((await listed(id)).content_hash).toBeNull();
+      expect(await downloaded(id)).toEqual(source);
+      await api(`/api/catalog/${id}/movies`, "POST", { original_title: "mine" });
+      expect(parseCatalog(await downloaded(id)).movies).toHaveLength(2);
+      const agreed = await synced(library([film(1, "A")]));
+      expect(await downloaded(agreed)).toEqual(source);
+    });
+  });
 
   it("a push that ends after a re-import began does not clear its marker", async () => {
     const id = await synced(library([film(1, "A")]));

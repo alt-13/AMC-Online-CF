@@ -461,6 +461,7 @@ async function downloadLocal(c: CatalogRow) {
       onProgress: setBusy,
     });
   } catch (e) {
+    await refresh({ silent: true }); // it may be refused for a state the list does not show yet; clears `error`
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
     clearBusy();

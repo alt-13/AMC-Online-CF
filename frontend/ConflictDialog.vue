@@ -31,8 +31,9 @@
         here. Pushing is blocked because it would overwrite the complete cloud file. If
         it is still running, let it finish; otherwise take the remote version again,
         which also stops the other one.
-        If the cloud file was deleted, moved or renamed, export this library or import the
-        file from its new location instead.
+        Exporting is blocked too. If the cloud file was deleted, restore it or put a
+        backup in the same folder under the same name, then take the remote version. If
+        it was moved or renamed, import it from its new location instead.
       </template>
       <template v-else-if="pending">
         <strong class="text-text">{{ catalog.name || "(untitled)" }}</strong> has

@@ -844,6 +844,24 @@ describe("ConflictDialog", () => {
     expect(listCatalogs).toHaveBeenCalledTimes(2);
   });
 
+  it("in the libraries list, a refused export shows its reason and the row as it is now", async () => {
+    const listCatalogs = vi.fn(async (): Promise<unknown[]> => [{ ...catalog, synced_rev: 3 }]);
+    const downloadAmcFile = vi.fn(async () => { throw new Error("not finished"); });
+    const comp = await loadSfc("./CatalogsView.vue", {
+      vue: Vue, "./api": { cf: { listCatalogs }, downloadAmcFile, session: () => ({}) },
+      "./syncstatus": syncstatus, "./nav": {},
+      "./cloud": { transfers: {}, cloudSession: {}, cloudSettings: {}, checkRemoteStates: async () => {}, anyTransferActive: () => false },
+    });
+    const { s } = mount(comp, {});
+    await settle();
+    expect(s.chipKind(s.catalogs[0])).toBe("synced");
+    listCatalogs.mockResolvedValue([halfDone]);
+    await s.onExport(s.catalogs[0]);
+    expect(s.chipKind(s.catalogs[0])).toBe("conflict"); // what offers "Resolve…"
+    expect(s.error).toBe("not finished");
+    expect(s.busyId).toBe(null);
+  });
+
   it("Take remote agrees to the current revision, not the one in the list", async () => {
     const { s, reimport, onResolved } = await setup(async () => fresh);
     expect(s.pending).toBe(6);

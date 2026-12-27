@@ -67,6 +67,8 @@ hours old. Moved, or no baseline at all → record `differs` and throw
 push; a missing file is re-created. `force` ("Push mine") skips this, but no push
 passes an unfinished re-import (`content_hash = ''`) or a library that was synced
 elsewhere during the build (`last_sync_at` moved): the bytes may be incomplete.
+A download (`exportAmcFile`) likewise refuses an unfinished re-import, and a library
+whose `content_rev` moved while its pages were read.
 A first push (`pushAdoptingOrigin`) refuses an existing target unless the user
 confirmed the overwrite. Known limit: a remote change during the upload itself is
 still overwritten. If a later sync was recorded meanwhile, the overtaken push's

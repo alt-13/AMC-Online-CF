@@ -270,7 +270,7 @@ describe("buildAmcFile content_rev capture", () => {
 });
 
 describe("paged export bundle", () => {
-  it("fetches meta once and the row pages concurrently, matching the unpaged result", async () => {
+  it("fetches meta before and after the row pages, those concurrently, matching the unpaged result", async () => {
     const paths: string[] = [];
     const PAGE = 2;
     const fetcher: AuthedFetch = async (path) => {
@@ -311,7 +311,8 @@ describe("paged export bundle", () => {
 
     expect(new Uint8Array(await paged.arrayBuffer()))
       .toEqual(new Uint8Array(await defaultPaged.arrayBuffer()));
-    expect(paths.filter((p) => p.includes("part=meta"))).toHaveLength(1);
+    // Again after the pages: a re-import between them would mix old and new rows.
+    expect(paths.filter((p) => p.includes("part=meta"))).toHaveLength(2);
     // 4 movies at page size 2 => 2 movie pages.
     expect(paths.filter((p) => p.includes("part=movies"))).toHaveLength(2);
   });
