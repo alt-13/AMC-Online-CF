@@ -40,6 +40,21 @@ export interface ExportOptions {
    *  codepage lacks, with their titles. False rejects with an AbortError. Without
    *  it they are replaced unasked. */
   confirmInexact?: (titles: string[]) => Promise<boolean>;
+  /** Download only: the user chose to export a library whose re-import is unfinished. */
+  allowIncomplete?: boolean;
+}
+
+/** Thrown when a download is refused because a re-import is unfinished. The caller
+ *  may offer `allowIncomplete`, unless there are no `films` to export. */
+export class UnfinishedReimportError extends Error {
+  constructor(public films: number) {
+    super(
+      `A re-import of this library has not finished, so ${films ? "films may be missing" : "there are no films to export"}` +
+      " - nothing was exported. If it is still running, let it finish. " +
+      "Otherwise re-import the cloud file, restoring it from a backup first if it is missing.",
+    );
+    this.name = "UnfinishedReimportError";
+  }
 }
 
 /** How many poster GETs to keep in flight while prefetching. Higher than
@@ -113,11 +128,8 @@ async function buildInternal(
   };
   const meta = await jget<Meta>("part=meta");
   // '' marks an unfinished re-import; null is a healthy, never synced library.
-  if (wholeOnly && meta.catalog.content_hash === "") {
-    throw new Error(
-      "A re-import of this library has not finished, so films may be missing - nothing was exported. " +
-      'If it is still running, let it finish. Otherwise choose "Resolve…" and then "Take remote". Then export again.',
-    );
+  if (wholeOnly && meta.catalog.content_hash === "" && !(opts.allowIncomplete && meta.movieCount)) {
+    throw new UnfinishedReimportError(meta.movieCount);
   }
 
   const pageOffsets = (count: number): number[] =>
@@ -130,7 +142,8 @@ async function buildInternal(
       jget<ExtraRow[]>(`part=extras&limit=${pageSize}&offset=${offset}`))),
   ]);
 
-  // A re-import (or any edit) between the pages can mix old and new rows.
+  // A re-import (or any edit) between the pages can mix old and new rows, which
+  // `allowIncomplete` does not permit either.
   if (wholeOnly && (await jget<Meta>("part=meta")).content_rev !== meta.content_rev) {
     throw new Error("This library changed while it was being read - nothing was exported. Please export again.");
   }
@@ -224,7 +237,8 @@ async function buildInternal(
 }
 
 /** Rebuild an .amc file for `catalogId` and return it as a Blob for download.
- *  Throws rather than return a file that may be missing films. */
+ *  Throws rather than return a file that may be missing films, unless
+ *  `allowIncomplete` is set. */
 export async function exportAmcFile(catalogId: string, opts: ExportOptions): Promise<Blob> {
   return (await buildInternal(catalogId, opts, true)).blob;
 }

@@ -67,11 +67,15 @@ hours old. Moved, or no baseline at all → record `differs` and throw
 push; a missing file is re-created. `force` ("Push mine") skips this, but no push
 passes an unfinished re-import (`content_hash = ''`) or a library that was synced
 elsewhere during the build (`last_sync_at` moved): the bytes may be incomplete.
-A download (`exportAmcFile`) likewise refuses an unfinished re-import, and a library
-whose `content_rev` moved while its pages were read.
+A download (`exportAmcFile`) likewise refuses an unfinished re-import
+(`UnfinishedReimportError`), and a library whose `content_rev` moved while its pages
+were read. Only the first can be overridden, by the user in the libraries list
+(`allowIncomplete`), and only if any films are left: they may be the only copy. That
+file is named "INCOMPLETE - …", and the marker stays, so pushes stay refused.
 Known limit: a push writes replacements for letters the file's codepage lacks
 (CLAUDE.md rule 5) and still counts as synced, so taking the cloud file back later
-loses the originals; both dialogs that do so say it.
+loses the originals; the re-import and conflict dialogs say so, an import from the
+Cloud sync panel does not.
 A first push (`pushAdoptingOrigin`) refuses an existing target unless the user
 confirmed the overwrite. Known limit: a remote change during the upload itself is
 still overwritten. If a later sync was recorded meanwhile, the overtaken push's

@@ -31,9 +31,6 @@
         here. Pushing is blocked because it would overwrite the complete cloud file. If
         it is still running, let it finish; otherwise take the remote version again,
         which also stops the other one.
-        Exporting is blocked too. If the cloud file was deleted, restore it or put a
-        backup in the same folder under the same name, then take the remote version. If
-        it was moved or renamed, import it from its new location instead.
       </template>
       <template v-else-if="pending">
         <strong class="text-text">{{ catalog.name || "(untitled)" }}</strong> has
@@ -45,6 +42,12 @@
         <strong class="text-text">{{ catalog.name || "(untitled)" }}</strong> was
         last synced with — choose which side to keep.
       </template>
+    </p>
+    <p v-if="unfinished" class="text-sm text-muted mb-3">
+      If the cloud file was deleted, restore it or put a backup in the same folder under
+      the same name, then take the remote version. If it was moved or renamed, import it
+      from its new location instead. If it is gone for good, "Export" in the libraries
+      list can still save an incomplete copy of any films that are here.
     </p>
 
     <div class="flex flex-col gap-1 text-sm mb-4">

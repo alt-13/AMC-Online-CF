@@ -170,7 +170,7 @@ const MovieListView = defineAsyncComponent({
   loadingComponent: LoadingWorkspace,
   errorComponent: WorkspaceLoadFailed,
 });
-import { cf, downloadAmcFile, session, type CatalogRow } from "./api";
+import { cf, downloadAmcFile, UnfinishedReimportError, session, type CatalogRow } from "./api";
 import { providerLabel } from "./connector";
 import { cloudSession, syncCatalogToOrigin, pushAdoptingOrigin, findPushTarget, RemoteMovedError, reimportFromOrigin, switchProvider, CloudLoginRequiredError, cloudSettings, checkRemoteStates, transfers, anyTransferActive } from "./cloud";
 import { parseSourceRef, splitLocator, suggestPath, targetPath } from "./cloudref";
@@ -456,34 +456,48 @@ async function onExport(c: CatalogRow) {
 }
 
 /** Films with characters the file's codepage lacks: export anyway? */
-async function confirmInexact(titles: string[]): Promise<boolean> {
+async function confirmInexact(c: CatalogRow, titles: string[]): Promise<boolean> {
   const n = titles.length;
   const res = await ask({
     title: "Some characters can't be saved exactly",
     message:
-      `${n} film${n === 1 ? " contains" : "s contain"} characters that this library's .amc file can't store. ` +
+      `${n} film${n === 1 ? " contains" : "s contain"} characters that the .amc file of "${c.name || "(untitled)"}" can't store. ` +
       'The exported file will have the closest match instead (such as "a" for "ā"), or "?" where there is none. ' +
-      "Only the exported file is affected; your library here keeps the original text.",
+      "Only the exported file is affected; the library here keeps the original text.",
     items: titles,
     confirmLabel: "Download anyway",
   });
   return res.action === "confirm";
 }
 
-async function downloadLocal(c: CatalogRow) {
+async function downloadLocal(c: CatalogRow, allowIncomplete = false) {
   busyId.value = c.id;
   busyKind.value = "export";
   busyLabel.value = "Building…";
   error.value = "";
   try {
-    await downloadAmcFile(c.id, c.name || "catalog", {
+    await downloadAmcFile(c.id, (allowIncomplete ? "INCOMPLETE - " : "") + (c.name || "catalog"), {
       ...session(),
       onProgress: setBusy,
-      confirmInexact,
+      confirmInexact: (titles) => confirmInexact(c, titles),
+      allowIncomplete,
     });
   } catch (e) {
     if ((e as Error).name === "AbortError") return; // declined in confirmInexact
     await refresh({ silent: true }); // it may be refused for a state the list does not show yet; clears `error`
+    if (e instanceof UnfinishedReimportError && e.films) {
+      const res = await ask({
+        title: "Films may be missing",
+        message:
+          "A re-import has not finished. If it is still running, let it finish. If the cloud file still exists, or " +
+          "you can restore it from a backup, re-import it instead. Only if it is gone for good, export the " +
+          `${e.films} film${e.films === 1 ? "" : "s"} still here. Never replace a complete file with that copy.`,
+        confirmLabel: "Export incomplete copy",
+        danger: true,
+      });
+      if (res.action === "confirm") await downloadLocal(c, true);
+      return;
+    }
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
     clearBusy();

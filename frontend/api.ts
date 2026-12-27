@@ -11,7 +11,7 @@ import { serverError } from "../browser/servererror";
 
 export type { CatalogRow, CustomFieldDefRow, MovieRow };
 export { importAmcFile } from "../browser/import";
-export { exportAmcFile, downloadAmcFile } from "../browser/export";
+export { exportAmcFile, downloadAmcFile, UnfinishedReimportError } from "../browser/export";
 
 // --- session (tenant + auth header) ----------------------------------------
 //

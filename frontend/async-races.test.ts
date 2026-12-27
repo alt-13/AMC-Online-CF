@@ -16,7 +16,7 @@ import PrimeVue from "primevue/config";
 import InputText from "primevue/inputtext";
 import * as fields from "./fields";
 import * as syncstatus from "./syncstatus";
-import { cf as realCf } from "./api";
+import { cf as realCf, UnfinishedReimportError } from "./api";
 
 const { nextTick, reactive, h, createRenderer } = Vue;
 
@@ -848,7 +848,7 @@ describe("ConflictDialog", () => {
     const listCatalogs = vi.fn(async (): Promise<unknown[]> => [{ ...catalog, synced_rev: 3 }]);
     const downloadAmcFile = vi.fn(async () => { throw new Error("not finished"); });
     const comp = await loadSfc("./CatalogsView.vue", {
-      vue: Vue, "./api": { cf: { listCatalogs }, downloadAmcFile, session: () => ({}) },
+      vue: Vue, "./api": { cf: { listCatalogs }, downloadAmcFile, UnfinishedReimportError, session: () => ({}) },
       "./syncstatus": syncstatus, "./nav": {},
       "./cloud": { transfers: {}, cloudSession: {}, cloudSettings: {}, checkRemoteStates: async () => {}, anyTransferActive: () => false },
     });
@@ -859,6 +859,7 @@ describe("ConflictDialog", () => {
     await s.onExport(s.catalogs[0]);
     expect(s.chipKind(s.catalogs[0])).toBe("conflict"); // what offers "Resolve…"
     expect(s.error).toBe("not finished");
+    expect(s.dialog).toBe(null); // no override for any other refusal
     expect(s.busyId).toBe(null);
   });
 
@@ -880,7 +881,7 @@ describe("ConflictDialog", () => {
 
     const declined = s.downloadLocal(catalog);
     await settle();
-    expect(s.dialog.message).toContain("1 film contains characters");
+    expect(s.dialog.message).toContain(`1 film contains characters that the .amc file of "${catalog.name}"`);
     expect(s.dialog.items).toEqual(["Ida"]);
     s.settleDialog("cancel");
     await declined;
@@ -936,6 +937,60 @@ describe("ConflictDialog", () => {
     const html = await renderToString(Vue.createSSRApp(comp, { title: "t", items: ["Ida", "Paweł"] }));
     expect(html.match(/<li/g)).toHaveLength(2);
     expect(html).toContain("Paweł");
+  });
+
+  describe("in the libraries list, exporting an unfinished re-import", () => {
+    async function setup(download: (id: string, name: string, o: { allowIncomplete?: boolean }) => Promise<void>) {
+      const downloadAmcFile = vi.fn(download);
+      const comp = await loadSfc("./CatalogsView.vue", {
+        vue: Vue, "./api": { cf: { listCatalogs: async () => [halfDone] }, downloadAmcFile, UnfinishedReimportError, session: () => ({}) },
+        "./syncstatus": syncstatus, "./nav": {},
+        "./cloud": { transfers: {}, cloudSession: {}, cloudSettings: {}, checkRemoteStates: async () => {}, anyTransferActive: () => false },
+      });
+      const { s } = mount(comp, {});
+      await settle();
+      const exporting = s.onExport({ ...s.catalogs[0], name: "Films.amc" });
+      await settle();
+      return { s, downloadAmcFile, exporting };
+    }
+    const refuse = async (_id: string, _name: string, o: { allowIncomplete?: boolean }) => {
+      if (!o.allowIncomplete) throw new UnfinishedReimportError(2);
+    };
+
+    it("offers the incomplete copy, and cancelling exports nothing", async () => {
+      const { s, downloadAmcFile, exporting } = await setup(refuse);
+      expect(s.dialog).toMatchObject({ confirmLabel: "Export incomplete copy", danger: true });
+      expect(s.dialog.message).toMatch(/has not finished.*the 2 films still here/);
+      s.settleDialog("cancel");
+      await exporting;
+      expect(downloadAmcFile).toHaveBeenCalledOnce();
+      expect(s.busyId).toBe(null);
+    });
+
+    it("confirming downloads it under a name that says so", async () => {
+      const { s, downloadAmcFile, exporting } = await setup(refuse);
+      s.settleDialog("confirm");
+      await exporting;
+      expect(downloadAmcFile).toHaveBeenCalledTimes(2);
+      expect(downloadAmcFile.mock.calls[1]).toMatchObject(["c", "INCOMPLETE - Films.amc", { allowIncomplete: true }]);
+      expect(s.error).toBe("");
+      expect(s.busyId).toBe(null);
+    });
+
+    it("offers nothing when no films are left, and says so", async () => {
+      const { s, downloadAmcFile, exporting } = await setup(async () => { throw new UnfinishedReimportError(0); });
+      expect(s.dialog).toBe(null);
+      await exporting;
+      expect(downloadAmcFile).toHaveBeenCalledOnce();
+      expect(s.error).toContain("no films to export");
+    });
+
+    it("does not ask for a healthy library", async () => {
+      const { s, downloadAmcFile, exporting } = await setup(async () => {});
+      await exporting;
+      expect(s.dialog).toBe(null);
+      expect(downloadAmcFile.mock.calls).toMatchObject([["c", "Films.amc", { allowIncomplete: false }]]);
+    });
   });
 
   it("Take remote agrees to the current revision, not the one in the list", async () => {
