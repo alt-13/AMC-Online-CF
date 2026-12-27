@@ -6,6 +6,14 @@
   or drop it into App.vue for the CF deployment.
 -->
 <template>
+  <!-- Out here and sticky, so it stays in view while scrolling or in a library.
+       The wrapper stays mounted: a live region added with its text may go unread. -->
+  <div role="status" class="sticky top-0 z-30 shrink-0">
+    <div v-if="importNotices().length" class="px-4 py-2 bg-elevated border-b border-gold text-text text-sm text-center">
+      <p v-for="n in importNotices()" :key="n" class="m-0">{{ n }}</p>
+    </div>
+  </div>
+
   <!-- drilled into one library -->
   <MovieListView v-if="openCatalog" :catalog="openCatalog" :initial-movie-id="openMovieId" @libraries="showLibraries" :on-changed="onWorkspaceChanged" />
 
@@ -172,7 +180,7 @@ const MovieListView = defineAsyncComponent({
 });
 import { cf, downloadAmcFile, UnfinishedReimportError, session, type CatalogRow } from "./api";
 import { providerLabel } from "./connector";
-import { cloudSession, syncCatalogToOrigin, pushAdoptingOrigin, findPushTarget, RemoteMovedError, reimportFromOrigin, switchProvider, CloudLoginRequiredError, cloudSettings, checkRemoteStates, transfers, anyTransferActive } from "./cloud";
+import { cloudSession, syncCatalogToOrigin, pushAdoptingOrigin, findPushTarget, RemoteMovedError, reimportFromOrigin, switchProvider, CloudLoginRequiredError, cloudSettings, checkRemoteStates, transfers, anyTransferActive, importNotices } from "./cloud";
 import { parseSourceRef, splitLocator, suggestPath, targetPath } from "./cloudref";
 import { deriveStatus, formatTransfer } from "./syncstatus";
 import { pushView } from "./nav";
@@ -672,7 +680,8 @@ onMounted(async () => {
 // A push holds the tab: megajs runs in this page, so closing it mid-upload
 // aborts the transfer. replaceInFolder deletes the old remote file only AFTER
 // the new upload completes, so an aborted push leaves the cloud file intact and
-// the catalog simply stays "not synced" — but warn anyway.
+// the catalog simply stays "not synced" — but warn anyway. An import closed
+// midway is worse: it never rolls back (importNotices says what that means).
 function guardUnload(e: BeforeUnloadEvent) {
   if (!anyTransferActive()) return;
   e.preventDefault();

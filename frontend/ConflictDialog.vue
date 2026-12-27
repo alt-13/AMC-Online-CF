@@ -85,6 +85,7 @@
       as their replacement (such as "a" for "ā").
     </p>
 
+    <p v-if="busy === 'remote'" class="text-sm mb-3">{{ transfers[catalog.id]?.notice }}</p>
     <p v-if="error" class="text-danger text-sm mb-3">{{ error }}</p>
     <p v-if="loadError" class="text-danger text-sm mb-3">
       {{ loadError }}
@@ -120,7 +121,7 @@ import { detectEncoding, toReadable } from "../amc/transcode";
 import { summarizeDiff, type DiffSummary } from "./syncdiff";
 import { dropCachedAmc } from "./amccache";
 import {
-  downloadOriginBytes, syncCatalogToOrigin, reimportFromOrigin,
+  downloadOriginBytes, syncCatalogToOrigin, reimportFromOrigin, transfers,
 } from "./cloud";
 
 const props = defineProps<{

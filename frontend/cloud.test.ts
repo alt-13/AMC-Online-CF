@@ -435,6 +435,7 @@ describe("pull", () => {
 
     const pulling = cloud.pull(listed, linked);
     expect(cloud.transfers.c1.replacing).toBe(true); // before anything is awaited
+    expect(cloud.importNotices()).toEqual([expect.stringContaining("the new library")]); // the old one stays whole
     h.onDownload = () => { h.row.content_rev = 3; };
     await expect(pulling).rejects.toThrow(/changed before/);
     expect(h.imported).toEqual([]);
@@ -470,6 +471,15 @@ describe("reimportFromOrigin", () => {
     await cloud.reimportFromOrigin(row());
     await cloud.syncCatalogToOrigin(row());
     expect(seen).toEqual([true, false]);
+  });
+
+  it("warns against closing the tab from the download on, which a push does not", async () => {
+    const seen: string[][] = [];
+    h.onDownload = () => { seen.push(cloud.importNotices()); };
+    h.onBuild = () => { seen.push(cloud.importNotices()); };
+    await cloud.reimportFromOrigin(row());
+    await cloud.syncCatalogToOrigin(row());
+    expect(seen).toEqual([[expect.stringContaining("until you run the re-import again")], []]);
   });
 });
 

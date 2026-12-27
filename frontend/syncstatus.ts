@@ -19,6 +19,8 @@ export interface TransferState {
   /** The library's contents are being replaced or deleted by an import, so an
    *  edit made now would be lost. A push does not set this: edits are safe there. */
   replacing?: boolean;
+  /** Set for an import: what the user must know before closing the tab. */
+  notice?: string;
 }
 
 export type SyncStatus =

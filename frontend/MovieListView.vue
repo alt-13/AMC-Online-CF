@@ -17,7 +17,7 @@
 <template>
   <div class="workspace" :class="{ 'has-detail': selectedId }">
     <!-- LEFT: list -->
-    <section class="movie-list flex flex-col min-w-0 min-h-0 h-full bg-surface border-r border-border max-[760px]:border-r-0 max-[760px]:h-[100dvh]">
+    <section class="movie-list flex flex-col min-w-0 min-h-0 h-full bg-surface border-r border-border max-[760px]:border-r-0">
       <!-- Catalog bar: back to libraries + name + field/fetch actions.
            (Self-hosted keeps these in a global topbar; this view is per-catalog.) -->
       <div class="@container flex items-center gap-2 px-3 py-2.5 border-b border-border shrink-0">
@@ -974,14 +974,17 @@ function onDeleted(id: string, deletedContentRev?: number) {
   grid-template-rows: minmax(0, 1fr);
   height: 100dvh;
   overflow: hidden;
+  position: relative; /* holds the phone's detail pane */
 }
+/* The import notice above (CatalogsView) takes its height from the workspace. */
+:global(#app:has(> .workspace)) { display: flex; flex-direction: column; height: 100dvh; }
 .pane-detail { min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
 
 /* Mobile: single column; the detail slides over the full screen when a row is picked. */
 @media (max-width: 760px) {
   .workspace { grid-template-columns: 1fr; }
   .pane-detail {
-    position: fixed;
+    position: absolute;
     inset: 0;
     z-index: 40;
     background: var(--c-bg);

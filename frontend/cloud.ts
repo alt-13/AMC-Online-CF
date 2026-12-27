@@ -59,7 +59,8 @@ export const cloudSettings = reactive({
 });
 
 /**
- * Transfers currently running, keyed by catalog id.
+ * Transfers currently running, keyed by catalog id (a new import, which has no
+ * catalog yet, by a random key).
  *
  * Shared rather than component-local on purpose: the catalogs-list chip and the
  * workspace sync button both need "is a push in flight for catalog X", and
@@ -74,11 +75,11 @@ export const transfers = reactive<Record<string, TransferState>>({});
 const transferCount = new Map<string, number>();
 
 /** Mark a catalog as transferring and return a progress reporter + a finisher. */
-export function beginTransfer(catalogId: string, phase: string, replacing = false) {
+export function beginTransfer(catalogId: string, phase: string, replacing = false, notice?: string) {
   // A push reading rows that a re-import is replacing would upload half a library.
   if (transfers[catalogId]) throw new Error("A transfer for this library is already running");
   transferCount.set(catalogId, (transferCount.get(catalogId) ?? 0) + 1);
-  transfers[catalogId] = { phase, done: 0, total: 0, replacing };
+  transfers[catalogId] = { phase, done: 0, total: 0, replacing, notice };
   return {
     progress(done: number, total: number, nextPhase = phase) {
       const t = transfers[catalogId];
@@ -90,7 +91,27 @@ export function beginTransfer(catalogId: string, phase: string, replacing = fals
   };
 }
 
-/** True while any catalog is transferring — the beforeunload guard's condition. */
+// "may": until the first rows are written, closing the tab leaves no library, or
+// the old contents of the re-imported one.
+const NEW_IMPORT_NOTICE =
+  "An import is still running. Keep this tab open. If you close it, the new library may be left incomplete, " +
+  "with films missing. You would then have to delete it and import the file again.";
+const REIMPORT_NOTICE =
+  "A re-import is still running. Keep this tab open. If you close it, the library may be left incomplete, " +
+  "with films missing, until you run the re-import again.";
+
+/** Register an import that creates a library, from a local file or the cloud. */
+export function beginImport(phase: string) {
+  return beginTransfer(crypto.randomUUID(), phase, false, NEW_IMPORT_NOTICE);
+}
+
+/** The warnings of all running imports. The browser's own prompt on closing the
+ *  tab cannot show custom text, so the page shows these for as long as they run. */
+export function importNotices(): string[] {
+  return [...new Set(Object.values(transfers).flatMap((t) => t.notice ?? []))];
+}
+
+/** True while any transfer or import is running — the beforeunload guard's condition. */
 export function anyTransferActive(): boolean {
   return Object.keys(transfers).length > 0;
 }
@@ -437,6 +458,7 @@ export async function pull(
 
   let conn: Connection | null = null;
   try {
+    locks.push(beginImport("download"));
     for (const c of replaces) locks.push(beginTransfer(c.id, "download", true));
     conn = await openSession(mine.provider);
     const { file, bytes } = sourceRef
@@ -522,7 +544,7 @@ export async function reimportFromOrigin(
   if (!catalog.source_ref) throw new Error("catalog has no cloud origin");
   const { provider } = parseSourceRef(catalog.source_ref);
 
-  const tx = beginTransfer(catalog.id, "download", true);
+  const tx = beginTransfer(catalog.id, "download", true, REIMPORT_NOTICE);
   let conn: Connection | null = null;
   try {
     conn = await openSession(provider);

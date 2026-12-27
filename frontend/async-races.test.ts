@@ -3,8 +3,8 @@
 // These run the REAL setup() of MovieDetail / MovieListView / ConflictDialog / …:
 // the SFC script is compiled here, its ./api and ./cloud imports are replaced by
 // mocks, and it is mounted with a no-op renderer (no DOM library is installed),
-// so templates are not covered, except ConflictDialog's, rendered to a string,
-// and MovieListView's poster cell.
+// so templates are not covered, except ConflictDialog's and CatalogsView's,
+// rendered to a string, and MovieListView's poster cell.
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { readFileSync } from "node:fs";
 import { transformWithOxc } from "vite";
@@ -17,6 +17,11 @@ import InputText from "primevue/inputtext";
 import * as fields from "./fields";
 import * as syncstatus from "./syncstatus";
 import { cf as realCf, UnfinishedReimportError } from "./api";
+import * as realCloud from "./cloud";
+import * as connectors from "./connector";
+
+const importAmcFile = vi.hoisted(() => vi.fn());
+vi.mock("./api", async (original) => ({ ...(await original<object>()), importAmcFile }));
 
 const { nextTick, reactive, h, createRenderer } = Vue;
 
@@ -775,6 +780,26 @@ describe("ConflictDialog", () => {
     expect(button("Take remote")).toMatch(/ disabled/); // the row is not known yet
   });
 
+  it("warns against closing the tab while Take remote runs, not while Push mine does", async () => {
+    const notice = "keep this tab open";
+    const never = () => new Promise(() => {});
+    for (const [choice, shown] of [["Take remote", true], ["Push mine", false]] as const) {
+      let dialog!: Vue.Slots;
+      const comp = await loadSfc("./ConflictDialog.vue", {
+        vue: Vue, "./api": { cf: { catalogInfo: async () => fresh } },
+        "./cloud": { transfers: { c: { notice } }, reimportFromOrigin: never, syncCatalogToOrigin: never },
+        "primevue/button": { default: () => null },
+        "primevue/dialog": { default: (_p: object, { slots }: Vue.SetupContext) => { dialog = slots; return null; } },
+      }, true);
+      mount(comp, { catalog, onResolved() {} });
+      await settle();
+      const html = () => renderToString(Vue.createSSRApp({ render: () => dialog.default!() }));
+      expect(await html()).not.toContain(notice);
+      dialog.footer!().find((b) => b.props?.label?.startsWith(choice))!.props!.onClick();
+      expect((await html()).includes(notice)).toBe(shown);
+    }
+  });
+
   it.each(["onTakeRemote", "onPushMine"])("%s reports its end after an unmount, also a failure", async (choice) => {
     for (const fails of [false, true]) {
       const { s, cf, reimport, push, onResolved, unmount } = await setup(async () => fresh);
@@ -1038,6 +1063,92 @@ describe("ConflictDialog", () => {
     await s.loadInfo();
     await s.onTakeRemote();
     expect(reimport).toHaveBeenCalledOnce();
+  });
+});
+
+describe("closing the tab", () => {
+  const withWakeLock = (fn: () => unknown) => fn();
+  const api = { cf: { listCatalogs: async () => [] }, importAmcFile, session: () => ({}) };
+  const viewModules = { vue: Vue, "./api": api, "./syncstatus": syncstatus, "./nav": {}, "./cloud": { ...realCloud, checkRemoteStates: async () => {} } };
+
+  /** The real libraries view; `blocked` closes the tab and tells whether the browser would ask. */
+  async function openTab() {
+    const listeners: Record<string, (e: unknown) => void> = {};
+    vi.stubGlobal("window", { addEventListener: (type: string, f: () => void) => { listeners[type] = f; }, removeEventListener() {} });
+    const { unmount } = mount(await loadSfc("./CatalogsView.vue", viewModules), {});
+    await settle();
+    const blocked = () => {
+      const preventDefault = vi.fn();
+      listeners.beforeunload({ preventDefault });
+      return preventDefault.mock.calls.length > 0;
+    };
+    return { blocked, unmount };
+  }
+
+  async function startFileImport() {
+    const { s, unmount } = mount(await loadSfc("./CatalogImport.vue", {
+      vue: Vue, "./api": api, "./cloud": realCloud, "./wakelock": { withWakeLock },
+    }), {});
+    s.onPick({ target: { files: [{ name: "a.amc" }] } });
+    return { s, unmount };
+  }
+
+  async function startCloudImport() {
+    const mega = connectors.connectorFor("mega");
+    const file = { name: "a.amc", size: 1, fingerprint: "f", node: {} };
+    vi.spyOn(mega, "login").mockResolvedValue({ session: {}, email: "" });
+    vi.spyOn(mega, "refresh").mockImplementation(async (x) => x);
+    vi.spyOn(mega, "listAmc").mockResolvedValue([]);
+    vi.spyOn(mega, "sourceRefOf").mockReturnValue(null);
+    vi.spyOn(mega, "download").mockResolvedValue(new Uint8Array(1));
+    vi.spyOn(realCf, "listCatalogs").mockResolvedValue([]);
+    await realCloud.connect("mega", {});
+    const { s, unmount } = mount(await loadSfc("./CloudSync.vue", {
+      vue: Vue, "./cloud": { ...realCloud, loadCloudConfig: async () => {} }, "./connector": connectors, "./wakelock": { withWakeLock },
+    }), {});
+    void s.pullFile(file);
+    return { s, unmount };
+  }
+
+  it.each([["file", startFileImport], ["cloud", startCloudImport]])(
+    "asks first during a %s import, also once its panel is gone, but not before or after", async (_kind, start) => {
+      const tab = await openTab();
+      for (const fails of [false, true]) {
+        const importing = deferred<string>(); // settles after the rollback
+        importAmcFile.mockReset().mockReturnValue(importing.promise);
+        expect(tab.blocked()).toBe(false);
+        const { s, unmount } = await start();
+        await vi.waitFor(() => expect(importAmcFile).toHaveBeenCalledOnce());
+        expect(tab.blocked()).toBe(true);
+        unmount(); // a library was opened
+        expect(tab.blocked()).toBe(true);
+        expect(realCloud.importNotices()).toEqual([expect.stringContaining("delete it and import the file again")]);
+        if (fails) importing.reject(new Error("offline"));
+        else importing.resolve("new");
+        await settle();
+        expect(s.error).toBe(fails ? "offline" : "");
+        expect(tab.blocked()).toBe(false);
+        expect(realCloud.importNotices()).toEqual([]);
+      }
+      tab.unmount();
+      realCloud.disconnect();
+      vi.restoreAllMocks();
+    });
+
+  it("shows what it would do for as long as an import runs, not for a push", async () => {
+    const none = { default: () => null };
+    const comp = await loadSfc("./CatalogsView.vue", {
+      ...viewModules, "primevue/button": none, "primevue/progressbar": none, "./CatalogImport.vue": none,
+      "./CloudSync.vue": none, "./ConfirmDialog.vue": none, "./ConflictDialog.vue": none,
+    }, true);
+    const html = () => renderToString(Vue.createSSRApp(comp).directive("tooltip", {}));
+    const push = realCloud.beginTransfer("c", "building");
+    expect(await html()).not.toContain("Keep this tab open");
+    const tx = realCloud.beginImport("reading");
+    expect(await html()).toContain("Keep this tab open");
+    tx.end();
+    push.end();
+    expect(await html()).not.toContain("Keep this tab open");
   });
 });
 

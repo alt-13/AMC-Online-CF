@@ -46,6 +46,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { importAmcFile, session } from "./api";
+import { beginImport } from "./cloud";
 import { withWakeLock } from "./wakelock";
 import type { ImportPhase } from "../browser/import";
 
@@ -86,6 +87,7 @@ async function run(file: File) {
   phase.value = "reading";
   done.value = 0;
   total.value = 0;
+  const tx = beginImport("reading"); // outlives this component, like the import
   try {
     const catalogId = await withWakeLock(() =>
       importAmcFile(file, {
@@ -102,6 +104,7 @@ async function run(file: File) {
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
+    tx.end();
     busy.value = false;
     if (fileInput.value) fileInput.value.value = "";
   }
