@@ -60,7 +60,7 @@ export const cloudSettings = reactive({
 
 /**
  * Transfers currently running, keyed by catalog id (a new import, which has no
- * catalog yet, by a random key).
+ * catalog yet, or a bulk add, by a random key).
  *
  * Shared rather than component-local on purpose: the catalogs-list chip and the
  * workspace sync button both need "is a push in flight for catalog X", and
@@ -100,9 +100,18 @@ const REIMPORT_NOTICE =
   "A re-import is still running. Keep this tab open. If you close it, the library may be left incomplete, " +
   "with films missing, until you run the re-import again.";
 
+const BULK_ADD_NOTICE =
+  "Films from your list are still being added. Keep this tab open. If you close it, the remaining films will " +
+  "not be added, and you would have to enter the list again.";
+
 /** Register an import that creates a library, from a local file or the cloud. */
 export function beginImport(phase: string) {
   return beginTransfer(crypto.randomUUID(), phase, false, NEW_IMPORT_NOTICE);
+}
+
+/** Register a "Bulk add" run. Not under its catalog's id: it must not lock it. */
+export function beginBulkAdd() {
+  return beginTransfer(crypto.randomUUID(), "adding", false, BULK_ADD_NOTICE);
 }
 
 /** The warnings of all running imports. The browser's own prompt on closing the

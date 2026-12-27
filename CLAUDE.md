@@ -263,8 +263,8 @@ element unmounts.
 uploads posters first (PUT `/api/import/poster`), then POSTs the catalog +
 custom-field defs, then POSTs movies in chunks (default 200) to
 `/api/import/movies`. Keep chunk sizes small enough that a single request stays
-well under Worker limits. Every import must register in `transfers`
-(`frontend/cloud.ts`), or closing the tab midway gives no warning.
+well under Worker limits. Every import, bulk add included, must register in
+`transfers` (`frontend/cloud.ts`), or closing the tab midway gives no warning.
 
 **12. `movies.number` is user-editable, non-unique, and int32-bounded.** It is the
 on-disk catalog number and it is the one column a user can freely collide: real

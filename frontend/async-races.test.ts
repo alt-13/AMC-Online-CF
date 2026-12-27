@@ -19,6 +19,7 @@ import * as syncstatus from "./syncstatus";
 import { cf as realCf, UnfinishedReimportError } from "./api";
 import * as realCloud from "./cloud";
 import * as connectors from "./connector";
+import * as bulk from "./bulk";
 
 const importAmcFile = vi.hoisted(() => vi.fn());
 vi.mock("./api", async (original) => ({ ...(await original<object>()), importAmcFile }));
@@ -1134,6 +1135,41 @@ describe("closing the tab", () => {
       realCloud.disconnect();
       vi.restoreAllMocks();
     });
+
+  it("asks first during a bulk add, also once its dialog is gone, but not before or after", async () => {
+    const tab = await openTab();
+    const search = deferred<unknown[]>();
+    const { s, unmount } = mount(await loadSfc("./BulkImportDialog.vue", {
+      vue: Vue, "./cloud": realCloud, "./fields": fields, "./bulk": bulk,
+      "./api": { omdb: { keyState: async () => ({ hasKey: true }), search: () => search.promise } },
+    }), { catalogId: "c", movies: [], duplicateField: "", onChanged() {} });
+    s.text = "Heat (1995)";
+    expect(tab.blocked()).toBe(false);
+    const running = s.start();
+    await settle();
+    expect(tab.blocked()).toBe(true);
+    expect(realCloud.transfers).not.toHaveProperty("c"); // the library stays usable
+    unmount();
+    expect(tab.blocked()).toBe(true);
+    expect(realCloud.importNotices()).toEqual([expect.stringContaining("remaining films")]);
+    search.resolve([]);
+    await running;
+    expect(tab.blocked()).toBe(false);
+    tab.unmount();
+  });
+
+  it("the bulk add dialog shows its warning during a run", async () => {
+    const comp = await loadSfc("./BulkImportDialog.vue", {
+      vue: Vue, "./cloud": realCloud, "./fields": fields, "./bulk": bulk, "./api": {},
+      "primevue/button": { default: () => null }, "primevue/textarea": { default: () => null },
+      "primevue/dialog": { default: (_p: object, { slots }: Vue.SetupContext) => slots.default?.() },
+    }, true);
+    const html = () => renderToString(Vue.createSSRApp(comp, { catalogId: "c", movies: [], duplicateField: "", onChanged() {} }));
+    expect(await html()).not.toContain("Keep this tab open");
+    const tx = realCloud.beginBulkAdd();
+    expect(await html()).toContain("remaining films");
+    tx.end();
+  });
 
   it("shows what it would do for as long as an import runs, not for a push", async () => {
     const none = { default: () => null };

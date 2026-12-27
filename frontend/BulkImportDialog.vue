@@ -15,6 +15,10 @@
     :breakpoints="{ '760px': '95vw' }"
     @update:visible="(v: boolean) => { if (!v) emit('close'); }"
   >
+    <!-- Also shown by CatalogsView, but dimmed behind this dialog. -->
+    <div role="status">
+      <p v-for="n in importNotices()" :key="n" class="text-sm m-0 mb-3">{{ n }}</p>
+    </div>
     <template v-if="!started">
       <p class="text-xs text-muted m-0 mb-2">
         One film per line, title and year — e.g. <code>Heat (1995)</code>, <code>Alien, 1979</code>, <code>Up 2009</code>.
@@ -62,6 +66,7 @@ import Textarea from "primevue/textarea";
 import Button from "primevue/button";
 import ProgressBar from "primevue/progressbar";
 import { cf, omdb, type MovieRow } from "./api";
+import { beginBulkAdd, importNotices } from "./cloud";
 import { findDuplicate } from "./fields";
 import { parseBulkList, bestMatch } from "./bulk";
 
@@ -105,6 +110,7 @@ async function start() {
   const excluded = excludedFields();
   const known = [...props.movies];
   started.value = running.value = true;
+  const tx = beginBulkAdd(); // outlives this component, like the run
   done.value = added.value = 0;
   missed.value = [];
   let rev: number | undefined;
@@ -149,6 +155,7 @@ async function start() {
       done.value++;
     }
   }
+  tx.end();
   running.value = stopping.value = false;
   if (added.value) props.onChanged(rev);
 }
