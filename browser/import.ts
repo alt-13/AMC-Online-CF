@@ -11,6 +11,7 @@ import { runPool } from "./pool";
 import { runJob } from "./amcworker";
 import type { ImportJobResult, PosterJob } from "./amcjob";
 import { sweepAll } from "./sweep";
+import { serverError } from "./servererror";
 
 /** Progress stages an import reports, in the order they occur. */
 export type ImportPhase = "reading" | "hashing" | "posters" | "rows";
@@ -166,12 +167,10 @@ async function existingBlobKeys(send: AuthedFetch, catalogId: string): Promise<S
 
 /** Fail an import step, keeping the 409 of a re-import that a newer one overtook
  *  readable. */
-function stepFailed(step: string, res: Response): Error {
-  return new Error(
-    res.status === 409
-      ? "Another re-import of this library was started, probably on another device, so this one was stopped."
-      : `${step} failed (${res.status})`,
-  );
+async function stepFailed(step: string, res: Response): Promise<Error> {
+  return res.status === 409
+    ? new Error("Another re-import of this library was started, probably on another device, so this one was stopped.")
+    : serverError(res, `${step} failed (${res.status})`);
 }
 
 /**
@@ -246,7 +245,7 @@ export async function importAmcFile(file: Blob, opts: ImportOptions): Promise<st
         { method: "POST", body: JSON.stringify({ catalogId, catalog: rows.catalog, customFieldDefs: rows.customFieldDefs, reimport: token }) },
         { "content-type": "application/json" },
       );
-      if (!defs.ok) throw stepFailed("custom field defs", defs);
+      if (!defs.ok) throw await stepFailed("custom field defs", defs);
     } else {
       const created = await send(
         "/api/import/catalog",
@@ -277,7 +276,7 @@ export async function importAmcFile(file: Blob, opts: ImportOptions): Promise<st
         { method: "POST", body: JSON.stringify({ movies, extras }) },
         { "content-type": "application/json" },
       );
-      if (!res.ok) throw stepFailed(`movie chunk ${i}`, res);
+      if (!res.ok) throw await stepFailed(`movie chunk ${i}`, res);
       committedRev++;
       opts.onProgress?.(Math.min(i + chunkSize, rows.movies.length), rows.movies.length, "rows");
     }

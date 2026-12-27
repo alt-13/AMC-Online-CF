@@ -88,6 +88,7 @@ export:   browser: GET bundle(D1) → fetch posters(R2) → rowsToCatalog → se
 │   ├── amcworker.ts    ← spawn/transfer/terminate one worker per job; runs inline where Worker is absent
 │   ├── pool.ts         ← runPool: bounded-concurrency task pool
 │   ├── sweep.ts        ← sweepAll: client loop that drives the Worker's bounded R2 sweeps
+│   ├── servererror.ts  ← serverError: a failed request's `{ error }` text, else the caller's fallback
 │   ├── cloudpath.ts    ← the provider-neutral `.amc` path grammar (splitAmcPath/isAmcName)
 │   ├── mega.ts         ← megajs login + fingerprinted up/download + folder resolution
 │   └── mega-fingerprint.ts ← client-side Mega fingerprint (MEGAsync rejects files without it)

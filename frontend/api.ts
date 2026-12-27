@@ -7,6 +7,7 @@
 import type { CatalogRow, CustomFieldDefRow, MovieRow } from "../amc/mapping";
 import { sha256Hex, blobKey, isBlobKey } from "../amc/posterkey";
 import { sweepAll } from "../browser/sweep";
+import { serverError } from "../browser/servererror";
 
 export type { CatalogRow, CustomFieldDefRow, MovieRow };
 export { importAmcFile } from "../browser/import";
@@ -42,6 +43,9 @@ export function session(): {
   return { tenantId: _tenantId, authHeader: _authHeader, fetcher: authedFetch };
 }
 
+const requestError = (action: string, res: Response): Promise<Error> =>
+  serverError(res, `${action} -> ${res.status}`);
+
 // --- auth ------------------------------------------------------------------
 //
 // register/login return { access_token, tenant_id } and set an httpOnly refresh
@@ -62,16 +66,7 @@ async function authPost(path: string, body?: unknown): Promise<AuthResponse> {
     credentials: "include", // send/receive the refresh cookie
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  if (!res.ok) {
-    let msg = `${path} -> ${res.status}`;
-    try {
-      const j = (await res.json()) as { error?: string };
-      if (j.error) msg = j.error;
-    } catch {
-      /* non-JSON error body */
-    }
-    throw new Error(msg);
-  }
+  if (!res.ok) throw Object.assign(await requestError(path, res), { status: res.status });
   return res.json() as Promise<AuthResponse>;
 }
 
@@ -151,7 +146,7 @@ async function authedFetch(path: string, init: RequestInit = {}, extra: Record<s
 
 async function jget<T>(path: string): Promise<T> {
   const res = await authedFetch(path);
-  if (!res.ok) throw new Error(`${path} -> ${res.status}`);
+  if (!res.ok) throw await requestError(path, res);
   return res.json() as Promise<T>;
 }
 
@@ -235,7 +230,7 @@ export const cf = {
       method: "PUT",
       body: JSON.stringify(patch),
     }, { "content-type": "application/json" });
-    if (!res.ok) throw new Error(`update movie -> ${res.status}`);
+    if (!res.ok) throw await requestError("update movie", res);
     return res.json() as Promise<MovieRow & { extras: Extra[]; content_rev?: number }>;
   },
 
@@ -243,7 +238,7 @@ export const cf = {
    *  button stays accurate without re-fetching the catalog row. */
   deleteMovie: async (id: string): Promise<number | undefined> => {
     const res = await authedFetch(`/api/movies/${encodeURIComponent(id)}`, { method: "DELETE" });
-    if (!res.ok && res.status !== 204) throw new Error(`delete movie -> ${res.status}`);
+    if (!res.ok && res.status !== 204) throw await requestError("delete movie", res);
     if (res.status === 204) return undefined; // pre-migration Workers
     const body = (await res.json().catch(() => ({}))) as { content_rev?: number };
     return body.content_rev;
@@ -261,7 +256,7 @@ export const cf = {
       method: "POST",
       body: JSON.stringify({ source_ref: sourceRef }),
     }, { "content-type": "application/json" });
-    if (!res.ok) throw new Error(`set source_ref -> ${res.status}`);
+    if (!res.ok) throw await requestError("set source_ref", res);
   },
 
   /** Record the outcome of a push. `syncedRev` must be the content_rev the
@@ -285,7 +280,7 @@ export const cf = {
         "This library was re-imported or synced on another device meanwhile, so it is not marked as synced. Please check its status before syncing again.",
       );
     }
-    if (!res.ok) throw new Error(`sync-state -> ${res.status}`);
+    if (!res.ok) throw await requestError("sync-state", res);
   },
 
   /** Batch-record remote check verdicts from one tree read. */
@@ -303,7 +298,7 @@ export const cf = {
       { method: "POST", body: JSON.stringify({ states }) },
       { "content-type": "application/json" },
     );
-    if (!res.ok) throw new Error(`remote-state -> ${res.status}`);
+    if (!res.ok) throw await requestError("remote-state", res);
   },
 
   /** Create a movie in a catalog. The Worker assigns the next on-disk number;
@@ -318,7 +313,7 @@ export const cf = {
       method: "POST",
       body: JSON.stringify(patch),
     }, { "content-type": "application/json" });
-    if (!res.ok) throw new Error(`create movie -> ${res.status}`);
+    if (!res.ok) throw await requestError("create movie", res);
     return res.json() as Promise<MovieRow & { content_rev?: number }>;
   },
 
@@ -328,7 +323,7 @@ export const cf = {
       method: "PUT",
       body: bytes as BodyInit,
     }, { "x-poster-key": key, "content-type": "application/octet-stream" });
-    if (!res.ok) throw new Error(`store poster -> ${res.status}`);
+    if (!res.ok) throw await requestError("store poster", res);
   },
 
   /** Re-encode an image to JPEG (the format .amc embeds) and store it as the
@@ -360,7 +355,7 @@ export const cf = {
     imageUrl: string,
   ): Promise<MovieRow & { content_rev?: number }> => {
     const proxied = await authedFetch(`/api/proxy-image?url=${encodeURIComponent(imageUrl)}`);
-    if (!proxied.ok) throw new Error(`fetch image -> ${proxied.status}`);
+    if (!proxied.ok) throw await requestError("fetch image", proxied);
     const updated = await cf.setPicture(movie, await proxied.blob());
     if (movie.poster_key) await cf.deleteLegacyPoster(movie.poster_key);
     return updated;
@@ -381,7 +376,7 @@ export const cf = {
       `/api/poster?key=${encodeURIComponent(key)}`,
       isBlobKey(key) ? {} : { cache: "no-store" },
     );
-    if (!res.ok) throw new Error(`poster -> ${res.status}`);
+    if (!res.ok) throw await requestError("poster", res);
     return URL.createObjectURL(await res.blob());
   },
 
@@ -469,7 +464,7 @@ function keyApi(which: "omdb" | "tmdb") {
         method: "PUT",
         body: JSON.stringify({ key }),
       }, { "content-type": "application/json" });
-      if (!res.ok) throw new Error(`save ${label} key -> ${res.status}`);
+      if (!res.ok) throw await requestError(`save ${label} key`, res);
       return res.json() as Promise<KeyState>;
     },
   };
@@ -531,7 +526,7 @@ export const settings = {
       method: "PUT",
       body: JSON.stringify(s),
     }, { "content-type": "application/json" });
-    if (!res.ok) throw new Error(`save settings -> ${res.status}`);
+    if (!res.ok) throw await requestError("save settings", res);
     return res.json() as Promise<AppSettings>;
   },
 };
@@ -565,7 +560,7 @@ export const cloud = {
       method: "PUT",
       body: JSON.stringify(patch),
     }, { "content-type": "application/json" });
-    if (!res.ok) throw new Error(`save cloud config -> ${res.status}`);
+    if (!res.ok) throw await requestError("save cloud config", res);
     return res.json() as Promise<CloudConfig>;
   },
 
@@ -575,7 +570,7 @@ export const cloud = {
       method: "POST",
       body: JSON.stringify({ provider }),
     }, { "content-type": "application/json" });
-    if (!res.ok) throw new Error(`cloud connect -> ${res.status}`);
+    if (!res.ok) throw await requestError("cloud connect", res);
     return res.json() as Promise<{ provider: string; path: string; credential: string }>;
   },
 };

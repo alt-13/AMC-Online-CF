@@ -78,6 +78,18 @@ describe("importAmcFile", () => {
     );
   });
 
+  it.each([
+    [422, '{"error":"movie insert failed: UNIQUE constraint"}', "movie insert failed: UNIQUE constraint"],
+    [500, '{"error":"internal error"}', "movie chunk 0 failed (500) (internal error)"],
+    [502, "<html>", "movie chunk 0 failed (502)"],
+    [409, '{"error":"a newer re-import of this catalog has started"}',
+      "Another re-import of this library was started, probably on another device, so this one was stopped."],
+  ])("explains a movie chunk refused with %i %s", async (status, body, message) => {
+    const fetcher: AuthedFetch = async (path) =>
+      path.startsWith("/api/import/movies") ? new Response(body, { status }) : Response.json({});
+    await expect(importAmcFile(amcBlob(), { tenantId: "t1", fetcher })).rejects.toThrow(new Error(message));
+  });
+
   it("aborts a failure that happens before the catalog row exists", async () => {
     const { calls, fetcher } = stub("/api/import/catalog");
     await expect(importAmcFile(amcBlob(), { tenantId: "t1", fetcher })).rejects.toThrow(/catalog create/);

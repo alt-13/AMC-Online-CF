@@ -147,7 +147,11 @@ export function parseOmdb(
 
 async function getJson(url: string): Promise<unknown> {
   const res = await fetch(url, { headers: { "User-Agent": UA } });
-  if (!res.ok) throw new Error(`upstream ${res.status}`);
+  if (!res.ok) {
+    // OMDb explains a 401 (daily limit reached, invalid key) in the body.
+    const body = (await res.json().catch(() => null)) as { Error?: unknown } | null;
+    throw new Error(typeof body?.Error === "string" ? `OMDb: ${body.Error}` : `upstream ${res.status}`);
+  }
   return res.json();
 }
 
@@ -157,11 +161,19 @@ export async function searchImdb(query: string): Promise<OmdbSuggestion[]> {
 }
 
 export async function fetchOmdb(tt: string, apiKey: string, source: RatingSource = "imdb"): Promise<OmdbResult> {
-  const data = (await getJson(
-    `https://www.omdbapi.com/?i=${encodeURIComponent(tt)}&plot=full&apikey=${encodeURIComponent(apiKey)}`,
-  )) as Record<string, unknown>;
-  if (data.Response !== "True") {
-    throw new Error(`OMDb: ${String(data.Error ?? "unknown error")}`);
+  const key = encodeURIComponent(apiKey);
+  let data: Record<string, unknown>;
+  try {
+    data = (await getJson(
+      `https://www.omdbapi.com/?i=${encodeURIComponent(tt)}&plot=full&apikey=${key}`,
+    )) as Record<string, unknown>;
+    if (data.Response !== "True") {
+      throw new Error(`OMDb: ${String(data.Error ?? "unknown error")}`);
+    }
+  } catch (e) {
+    // The message goes to the client, and a fetch or JSON error can quote the URL or body.
+    const message = e instanceof Error ? e.message : String(e);
+    throw new Error(message.replaceAll(key, "***").replaceAll(apiKey, "***"));
   }
   return parseOmdb(tt, data, source);
 }

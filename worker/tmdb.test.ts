@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { parseFind, parseProviders, parseServiceList, tmdbUrl } from "./tmdb";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { fetchServiceList, parseFind, parseProviders, parseServiceList, tmdbUrl } from "./tmdb";
 
 describe("parseServiceList", () => {
   it("merges movie + tv lists, each service once, in the region's display order", () => {
@@ -80,5 +80,20 @@ describe("extinfo helpers", () => {
   it("isFresh is the 7-day window", () => {
     expect(isFresh(0, EXTINFO_TTL_MS - 1)).toBe(true);
     expect(isFresh(0, EXTINFO_TTL_MS)).toBe(false);
+  });
+});
+
+describe("TMDB errors never contain the API key", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const failure = (fetcher: (url: string) => Promise<Response>) => {
+    vi.stubGlobal("fetch", vi.fn(fetcher));
+    return fetchServiceList("s/cret", "AT").then(() => "no error", (e: Error) => e.message);
+  };
+
+  it("when fetch rejects quoting the URL", async () => {
+    expect(await failure(async (url) => { throw new Error(`Too many redirects: ${url}`); })).toBe("TMDB unreachable");
+  });
+  it("when a body that echoes the URL is not JSON", async () => {
+    expect(await failure(async () => new Response("s/cret"))).toBe("TMDB sent an unreadable answer");
   });
 });

@@ -72,9 +72,14 @@ export function parseProviders(data: unknown, region: string): Providers {
 }
 
 async function getJson(url: string, init: RequestInit): Promise<unknown> {
-  const res = await fetch(url, init);
+  // Fixed texts: a fetch or JSON error can quote the URL or body, and so the API key.
+  const res = await fetch(url, init).catch(() => {
+    throw new Error("TMDB unreachable");
+  });
   if (!res.ok) throw new Error(`TMDB ${res.status}`);
-  return res.json();
+  return res.json().catch(() => {
+    throw new Error("TMDB sent an unreadable answer");
+  });
 }
 
 /** IMDb id -> this region's streaming offers (two TMDB calls). */

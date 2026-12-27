@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { parseSuggestions, parseOmdb, parseRatings, extractTt } from "./omdb";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { fetchOmdb, parseSuggestions, parseOmdb, parseRatings, extractTt } from "./omdb";
 import { newMovieRow, todayDelphi } from "./movie-new";
 
 describe("extractTt", () => {
@@ -163,5 +163,26 @@ describe("parseOmdb rating source", () => {
   });
   it("always returns all ratings for the header", () => {
     expect(parseOmdb("tt1", data, "metacritic").ratings).toEqual({ imdb: 87, rt: 93, metacritic: null });
+  });
+});
+
+describe("fetchOmdb errors", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const failure = async (reply: () => Response, key = "k3y") => {
+    vi.stubGlobal("fetch", vi.fn(async () => reply()));
+    return fetchOmdb("tt1", key).then(() => "no error", (e: Error) => e.message);
+  };
+
+  it.each(["Request limit reached!", "Invalid API key!"])("passes on OMDb's 401 text %j", async (Error) => {
+    expect(await failure(() => Response.json({ Response: "False", Error }, { status: 401 }))).toBe(`OMDb: ${Error}`);
+  });
+  it("falls back to the status for a non-JSON body", async () => {
+    expect(await failure(() => new Response("<html>", { status: 503 }))).toBe("upstream 503");
+  });
+  it("never lets the API key into the message, raw or URL-encoded", async () => {
+    const message = await failure(() => {
+      throw new Error("Too many redirects: https://www.omdbapi.com/?apikey=s%2Fcret (s/cret)");
+    }, "s/cret");
+    expect(message).toBe("Too many redirects: https://www.omdbapi.com/?apikey=*** (***)");
   });
 });
