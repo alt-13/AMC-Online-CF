@@ -310,7 +310,7 @@ import ConflictDialog from "./ConflictDialog.vue";
 import {
   DEFAULT_SETTINGS, type AppSettings, COLOR_TAG_COLORS, COLOR_TAG_NAMES,
   searchScopes, scopeLabel, ALL_SEARCH_FIELDS, countSeries, findDuplicate, fieldLabel,
-  filterByWatch, watchSplitTip, type WatchFilter,
+  filterByWatch, watchSplitTip, parseCustom, type WatchFilter,
 } from "./fields";
 import { pushView, goBack, dropView } from "./nav";
 import { deriveStatus, SHOWS_SYNC_BUTTON, formatTransfer } from "./syncstatus";
@@ -566,14 +566,6 @@ function matches(m: MovieRow, term: string, field: string): boolean {
     return String(cv[field.slice(7)] ?? "").toLowerCase().includes(term);
   }
   return String((m as Record<string, unknown>)[field] ?? "").toLowerCase().includes(term);
-}
-
-function parseCustom(m: MovieRow): Record<string, string> {
-  try {
-    return JSON.parse(m.custom_values || "{}") as Record<string, string>;
-  } catch {
-    return {};
-  }
 }
 
 function customValues(m: MovieRow): string[] {

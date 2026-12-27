@@ -46,7 +46,7 @@ touches at most a handful of D1 rows and one poster — so 128 MB is never in pl
 | `amc/transcode.ts` | browser | legacy bytes ↔ D1-safe readable Unicode |
 | `amc/index.ts` | — | barrel exports |
 | `migrations/` | D1 | incremental deltas applied with `wrangler d1 migrations apply` |
-| `schema.sql` | D1 | BASELINE tables: `users`, `catalogs`, `custom_field_defs`, `movies`, `movie_extras`, `movies_fts`, `user_cloud`, `user_settings` |
+| `schema.sql` | D1 | BASELINE tables: `users`, `catalogs`, `custom_field_defs`, `movies`, `movie_extras`, `user_cloud`, `user_settings` |
 | `worker/index.ts` | Worker | `/api/*` router: auth + CRUD + create + import commit + export bundle + poster stream + cloud + omdb/tmdb keys + extinfo + settings + proxy-image |
 | `worker/auth.ts` | Worker | WebCrypto PBKDF2 password hashing + HS256 JWT + refresh cookie |
 | `worker/crypto.ts` | Worker | AES-256-GCM encrypt/decrypt for saved cloud credentials (HKDF key off `AUTH_SECRET`) |

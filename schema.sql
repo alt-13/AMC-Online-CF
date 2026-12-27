@@ -191,10 +191,3 @@ CREATE TABLE IF NOT EXISTS user_settings (
   updated_at INTEGER NOT NULL
 );
 -- NOTE: ext_info (ratings/streaming cache) is created by migrations/0005_extinfo.sql.
-
--- Full-text search over the fields people actually search. Populate on import
--- and keep in sync on edit; optional but cheap and keeps search off the hot path.
-CREATE VIRTUAL TABLE IF NOT EXISTS movies_fts USING fts5 (
-  original_title, translated_title, director, actors, description,
-  content=''  -- external-content-less; you insert rowid = movies.rowid
-);

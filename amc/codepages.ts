@@ -19,13 +19,6 @@
 export type LegacyEncoding = "windows-1252" | "windows-1250" | "windows-1251";
 export type TextEncoding = "utf-8" | LegacyEncoding;
 
-/** Legacy codepages offered in the UI, most common first. */
-export const LEGACY_ENCODINGS: ReadonlyArray<{ id: LegacyEncoding; label: string }> = [
-  { id: "windows-1252", label: "Western European (Windows-1252)" },
-  { id: "windows-1250", label: "Central European (Windows-1250)" },
-  { id: "windows-1251", label: "Cyrillic (Windows-1251)" },
-];
-
 const decoders = new Map<LegacyEncoding, TextDecoder>();
 const reverseMaps = new Map<LegacyEncoding, Map<string, number>>();
 

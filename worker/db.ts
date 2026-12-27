@@ -49,10 +49,6 @@ export async function getUserByEmail(env: Env, email: string): Promise<UserRow |
     .first<UserRow>();
 }
 
-export async function getUserById(env: Env, id: string): Promise<UserRow | null> {
-  return env.DB.prepare(`SELECT * FROM users WHERE id = ?`).bind(id).first<UserRow>();
-}
-
 /** True if an account with this id still exists. A single indexed PK lookup —
  *  cheap enough to run on the auth gate so a validly-signed token whose account
  *  is gone (DB reset, user deleted) is rejected with 401 instead of blowing up

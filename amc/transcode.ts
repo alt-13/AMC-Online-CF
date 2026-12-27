@@ -214,15 +214,3 @@ export function toRaw(cat: AMCCatalog, enc: TextEncoding): AMCCatalog {
   if (enc === "utf-8") return cat;
   return deepMapStrings(cat, (s) => decodeAmcString(encodeCp(s, enc)));
 }
-
-/**
- * Re-interpret already-stored readable strings under a different codepage,
- * without going back to the .amc file: reconstruct the raw bytes with the OLD
- * codepage, then decode them with the NEW one. Used by the post-import "change
- * text encoding" override. `from`/`to` must both be legacy pages (there is no
- * ambiguity to fix for a true UTF-8 catalog).
- */
-export function reinterpretString(s: string, from: LegacyEncoding, to: LegacyEncoding): string {
-  if (from === to) return s;
-  return decodeCp(encodeCp(s, from), to);
-}

@@ -14,8 +14,8 @@ export { exportAmcFile, downloadAmcFile } from "../browser/export";
 
 // --- session (tenant + auth header) ----------------------------------------
 //
-// Until the auth layer lands this is an x-tenant-id header stub. Wire
-// setSession() to your login flow: pass the JWT and the tenant it resolves to.
+// The Worker takes the tenant from the JWT; it is kept here only to build poster
+// keys.
 
 let _tenantId = "default";
 let _authHeader: string | undefined;
@@ -119,12 +119,10 @@ export const auth = {
       setSession("default", undefined);
     }
   },
-
-  isAuthenticated: (): boolean => _authHeader !== undefined,
 };
 
 function headers(extra: Record<string, string> = {}): HeadersInit {
-  const h: Record<string, string> = { "x-tenant-id": _tenantId, ...extra };
+  const h: Record<string, string> = { ...extra };
   if (_authHeader) h.authorization = _authHeader;
   return h;
 }
@@ -333,11 +331,25 @@ export const cf = {
     if (!res.ok) throw new Error(`store poster -> ${res.status}`);
   },
 
+  /** Re-encode an image to JPEG (the format .amc embeds) and store it as the
+   *  movie's poster. The caller then drops the old one (deleteLegacyPoster).
+   *
+   *  The key is the hash of the bytes, never the movie id: overwriting a key in
+   *  place would serve the old poster from the immutable cache for a year. */
+  setPicture: async (
+    movie: MovieRow,
+    image: Blob,
+  ): Promise<MovieRow & { content_rev?: number }> => {
+    const jpeg = await toJpeg(image);
+    const key = blobKey(_tenantId, movie.catalog_id, await sha256Hex(jpeg));
+    await cf.putPoster(key, jpeg);
+    return cf.updateMovie(movie.id, { poster_key: key, pic_path: ".jpg" });
+  },
+
   /**
    * Set a movie's poster from an image URL. The heavy lifting stays in the
    * browser (consistent with import/export): the Worker only proxies the fetch
-   * to dodge the IMDb CDN's missing CORS headers, then a canvas re-encodes the
-   * image to JPEG (the format .amc embeds) before it's stored in R2.
+   * to dodge the IMDb CDN's missing CORS headers.
    *
    * Also carries the catalog's new content_rev (via the underlying
    * updateMovie call) so the caller's sync button stays accurate without
@@ -349,28 +361,8 @@ export const cf = {
   ): Promise<MovieRow & { content_rev?: number }> => {
     const proxied = await authedFetch(`/api/proxy-image?url=${encodeURIComponent(imageUrl)}`);
     if (!proxied.ok) throw new Error(`fetch image -> ${proxied.status}`);
-    const jpeg = await toJpeg(await proxied.blob());
-
-    // Content-address the new artwork instead of overwriting the movie's key in
-    // place. Overwriting would replace the bytes behind a key the browser has
-    // cached as immutable, serving the old poster for a year.
-    const key = blobKey(_tenantId, movie.catalog_id, await sha256Hex(jpeg));
-    await cf.putPoster(key, jpeg);
-
-    const updated = await cf.updateMovie(movie.id, { poster_key: key, pic_path: ".jpg" });
-    // The row no longer points at the old object. A legacy key belonged to this
-    // movie alone, so reclaim it now; a blob key may be shared, so leave it to
-    // the GC. Best-effort: the edit above already succeeded, so a failure here
-    // (offline, DNS, CORS, …) must not be reported as a failed poster edit — it
-    // just leaves an orphaned legacy object for the GC to catch later.
-    const old = movie.poster_key;
-    if (old && old !== key && !isBlobKey(old)) {
-      try {
-        await cf.deleteLegacyPoster(old);
-      } catch (e) {
-        console.warn(`setPictureFromUrl: failed to delete legacy poster ${old}`, e);
-      }
-    }
+    const updated = await cf.setPicture(movie, await proxied.blob());
+    if (movie.poster_key) await cf.deleteLegacyPoster(movie.poster_key);
     return updated;
   },
 
@@ -378,8 +370,6 @@ export const cf = {
   // 401 — an <img> can't send an Authorization header. Use posterObjectUrl() to
   // fetch the bytes with the session header and bind the returned object URL to
   // the <img>. Remember to URL.revokeObjectURL() when the element goes away.
-  posterUrl: (key: string) => `/api/poster?key=${encodeURIComponent(key)}`,
-
   posterObjectUrl: async (key: string): Promise<string> => {
     // `no-store` exists for LEGACY keys only. Those are overwritten in place, so
     // the browser can hold an ETag without the body and the server answers 304
@@ -395,12 +385,18 @@ export const cf = {
     return URL.createObjectURL(await res.blob());
   },
 
-  /** Delete one LEGACY poster object. No-op for blob keys (the Worker refuses
-   *  them — a hash can be shared, so only the GC may remove one). */
+  /** Delete the LEGACY poster object a movie no longer points at. No-op for blob
+   *  keys (a hash can be shared, so only the GC may remove one). Best-effort: the
+   *  edit already succeeded, so a failure (offline, DNS, CORS, …) must not be
+   *  reported as a failed one — it just leaves an orphan. */
   deleteLegacyPoster: async (key: string): Promise<void> => {
     if (isBlobKey(key)) return;
-    const res = await authedFetch(`/api/poster?key=${encodeURIComponent(key)}`, { method: "DELETE" });
-    if (!res.ok) console.warn(`deleteLegacyPoster: ${key} -> ${res.status}`);
+    try {
+      const res = await authedFetch(`/api/poster?key=${encodeURIComponent(key)}`, { method: "DELETE" });
+      if (!res.ok) console.warn(`deleteLegacyPoster: ${key} -> ${res.status}`);
+    } catch (e) {
+      console.warn(`deleteLegacyPoster: ${key}`, e);
+    }
   },
 
   /** Reclaim superseded poster blobs, one R2 page per request. Best-effort:

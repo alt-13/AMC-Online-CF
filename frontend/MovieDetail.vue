@@ -569,11 +569,10 @@ import Select from "primevue/select";
 import Checkbox from "primevue/checkbox";
 import DatePicker from "primevue/datepicker";
 import Button from "primevue/button";
-import { cf, session, extinfo, type MovieRow, type CustomFieldDefRow, type Extra, type ExtInfo } from "./api";
+import { cf, extinfo, type MovieRow, type CustomFieldDefRow, type Extra, type ExtInfo } from "./api";
 import RatingsBar from "./RatingsBar.vue";
 import { ttOf, RATING_SOURCES } from "./ratings";
 import { regionFor } from "./regions";
-import { sha256Hex, blobKey, isBlobKey } from "../amc/posterkey";
 import OmdbDialog from "./OmdbDialog.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import {
@@ -1048,34 +1047,9 @@ async function onFile(ev: Event) {
   const film = { ...form } as MovieRow;
   posterMsg.value = "Uploading…";
   try {
-    // Re-encode to JPEG in the browser, then content-address it. The key is the
-    // hash of the bytes, never the movie id: overwriting a key in place would
-    // replace the bytes behind an immutably-cached URL.
-    const bitmap = await createImageBitmap(file);
-    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-    canvas.getContext("2d")!.drawImage(bitmap, 0, 0);
-    bitmap.close();
-    const jpeg = new Uint8Array(
-      await (await canvas.convertToBlob({ type: "image/jpeg", quality: 0.9 })).arrayBuffer(),
-    );
-    const previous = film.poster_key;
-    const key = blobKey(session().tenantId, film.catalog_id, await sha256Hex(jpeg));
-
-    await cf.putPoster(key, jpeg);
-    const updated = await cf.updateMovie(film.id, { poster_key: key, pic_path: ".jpg" });
-    await showPoster(film.id, key);
-    // Reclaim the old object only if it was a legacy per-movie key (this movie
-    // alone could reference it). Blob keys may be shared by identical artwork,
-    // so they are left to the GC. Best-effort: the new poster is already live
-    // by this point, so a cleanup failure (offline, DNS, CORS, …) must not be
-    // reported as a failed edit — it just leaves an orphaned legacy object.
-    if (previous && previous !== key && !isBlobKey(previous)) {
-      try {
-        await cf.deleteLegacyPoster(previous);
-      } catch (e) {
-        console.warn(`onFile: failed to delete legacy poster ${previous}`, e);
-      }
-    }
+    const updated = await cf.setPicture(film, file);
+    await showPoster(film.id, updated.poster_key);
+    if (film.poster_key) await cf.deleteLegacyPoster(film.poster_key);
     posterStatus(film, "");
     props.onChanged(updated.content_rev);
   } catch (e) {
@@ -1108,21 +1082,9 @@ async function removePoster() {
   const film = { ...form } as MovieRow;
   posterMsg.value = "Removing…";
   try {
-    const previous = film.poster_key;
     const updated = await cf.updateMovie(film.id, { poster_key: null, pic_path: "" });
     await showPoster(film.id, null);
-    // Reclaim the old object only if it was a legacy per-movie key (this movie
-    // alone could reference it). Blob keys may be shared by identical artwork,
-    // so they are left to the GC. Best-effort: the clear has already succeeded
-    // by this point, so a cleanup failure (offline, DNS, CORS, …) must not be
-    // reported as a failed edit — it just leaves an orphaned legacy object.
-    if (previous && !isBlobKey(previous)) {
-      try {
-        await cf.deleteLegacyPoster(previous);
-      } catch (e) {
-        console.warn(`removePoster: failed to delete legacy poster ${previous}`, e);
-      }
-    }
+    if (film.poster_key) await cf.deleteLegacyPoster(film.poster_key);
     posterStatus(film, "");
     props.onChanged(updated.content_rev);
   } catch (e) {

@@ -69,7 +69,7 @@ export:   browser: GET bundle(D1) → fetch posters(R2) → rowsToCatalog → se
 │   ├── transcode.ts    ← detectEncoding + toReadable(import)/toRaw(export): legacy bytes ↔ readable D1-safe Unicode (rule 5)
 │   ├── posterkey.ts    ← sha256Hex/blobKey/isBlobKey: content-addressed poster keys (rule 15)
 │   └── mapping.ts      ← catalogToRows (import) / rowsToCatalog (export); the poster→R2 split
-├── schema.sql          ← D1 BASELINE: users, catalogs, custom_field_defs, movies, movie_extras, movies_fts, user_cloud, user_settings (+ `ext_info` via migration 0005)
+├── schema.sql          ← D1 BASELINE: users, catalogs, custom_field_defs, movies, movie_extras, user_cloud, user_settings (+ `ext_info` via migration 0005)
 ├── migrations/         ← incremental deltas applied via `wrangler d1 migrations apply` (0001 catalogs.text_encoding, 0002 multi-provider user_cloud, 0003 sync tracking, 0004 sort_title → expression index, 0005 tmdb_key + ext_info ratings/streaming cache, 0006 `catalogs.display_name`)
 ├── worker/
 │   ├── index.ts        ← /api/* router: auth gate + CRUD + create + import/export + poster + /api/cloud + sync state + omdb/tmdb keys + extinfo + settings + proxy-image
@@ -249,7 +249,7 @@ sign in). Cloud credentials link to the account via the `user_cloud` table.
 **10. `/api/poster` is Bearer-gated, so a bare `<img src>` will 401.** An image
 tag can't send an Authorization header. Use `cf.posterObjectUrl(key)` (fetch the
 bytes with the session header → `URL.createObjectURL`) and revoke it when the
-element unmounts. `posterUrl()` is kept only for a future cookie-auth path.
+element unmounts.
 
 **11. Imports are chunked and idempotent-ish per catalog.** `importAmcFile`
 uploads posters first (PUT `/api/import/poster`), then POSTs the catalog +

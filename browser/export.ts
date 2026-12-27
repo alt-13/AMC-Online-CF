@@ -53,8 +53,7 @@ interface ExportBundle {
 }
 
 function headers(o: ExportOptions): HeadersInit {
-  return o.authHeader ? { authorization: o.authHeader, "x-tenant-id": o.tenantId }
-                      : { "x-tenant-id": o.tenantId };
+  return o.authHeader ? { authorization: o.authHeader } : {};
 }
 
 /** The caller's authed fetch, or a plain-fetch fallback using `authHeader`. */

@@ -24,7 +24,7 @@ export type AuthedFetch = (
 
 export interface ImportOptions {
   tenantId: string;
-  /** Bearer token / auth header value, once the auth layer is ported. */
+  /** Authorization header value ("Bearer …"). */
   authHeader?: string;
   /**
    * Request function to use. An import issues one request per poster, so it can
@@ -85,8 +85,7 @@ export interface ImportOptions {
 }
 
 function headers(o: ImportOptions, extra: Record<string, string> = {}): HeadersInit {
-  return o.authHeader ? { ...extra, authorization: o.authHeader, "x-tenant-id": o.tenantId }
-                      : { ...extra, "x-tenant-id": o.tenantId };
+  return o.authHeader ? { ...extra, authorization: o.authHeader } : extra;
 }
 
 /** The caller's authed fetch, or a plain-fetch fallback using `authHeader`. */

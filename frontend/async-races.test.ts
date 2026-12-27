@@ -71,15 +71,15 @@ describe("MovieDetail", () => {
     const cf = {
       getMovie: vi.fn(async (id: string): Promise<unknown> => film(id)),
       updateMovie: vi.fn(async (id: string, p: object): Promise<unknown> => ({ ...film(id), ...p, content_rev: 9 })),
+      setPicture: vi.fn(),
       setPictureFromUrl: vi.fn(),
       deleteMovie: vi.fn(),
       posterObjectUrl: vi.fn(async (k: string) => `blob:${k}`),
       ...over,
     };
     const comp = await loadSfc("./MovieDetail.vue", {
-      vue: Vue, "./fields": fields, "./api": { cf, extinfo: {}, session: () => ({ tenantId: "t" }) },
+      vue: Vue, "./fields": fields, "./api": { cf, extinfo: {} },
       "./ratings": { ttOf: () => null, RATING_SOURCES: [] },
-      "../amc/posterkey": { isBlobKey: () => true },
     });
     const props = reactive({
       movieId: "A", defs: [], siblings: [], settings: fields.DEFAULT_SETTINGS,
@@ -105,34 +105,16 @@ describe("MovieDetail", () => {
   });
 
   it("uploads a file to the film it was picked for", async () => {
-    const hash = deferred<string>();
-    const putPoster = vi.fn(async () => {});
-    const cf = {
-      getMovie: async (id: string) => film(id), putPoster,
-      updateMovie: vi.fn(async (id: string, p: object) => ({ ...film(id), ...p })),
-    };
-    vi.stubGlobal("createImageBitmap", async () => ({ width: 1, height: 1, close() {} }));
-    vi.stubGlobal("OffscreenCanvas", class {
-      getContext() { return { drawImage() {} }; }
-      async convertToBlob() { return new Blob(["x"]); }
-    });
-    const comp = await loadSfc("./MovieDetail.vue", {
-      vue: Vue, "./fields": fields, "./api": { cf, extinfo: {}, session: () => ({ tenantId: "t" }) },
-      "./ratings": { ttOf: () => null, RATING_SOURCES: [] },
-      "../amc/posterkey": { isBlobKey: () => true, sha256Hex: () => hash.promise, blobKey: (_t: string, c: string, k: string) => `${c}/${k}` },
-    });
-    const props = reactive({ movieId: "A", defs: [], siblings: [], settings: fields.DEFAULT_SETTINGS, onChanged() {}, onDeleted() {} });
-    const { s } = mount(comp, props);
-    await settle();
+    const d = deferred<unknown>();
+    const { s, props, cf } = await setup({ setPicture: vi.fn(() => d.promise) });
     void s.onFile({ target: { files: [new Blob(["x"])] } });
-    await settle();
     props.movieId = "B";
     await settle();
-    hash.resolve("h");
+    d.resolve({ ...film("A", { poster_key: "keyA" }), content_rev: 5 });
     await settle();
-    expect(putPoster).toHaveBeenCalledOnce();
-    expect(cf.updateMovie).toHaveBeenCalledWith("A", { poster_key: "c/h", pic_path: ".jpg" });
-    expect(s.form.poster_key).toBe(null);
+    expect((cf.setPicture.mock.calls[0] as unknown[])[0]).toMatchObject({ id: "A" });
+    expect(s.form).toMatchObject({ id: "B", poster_key: null });
+    expect(props.onChanged).toHaveBeenCalledWith(5);
   });
 
   it("ignores a late load, and shows no film when the load fails", async () => {
