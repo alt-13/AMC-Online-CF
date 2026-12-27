@@ -107,8 +107,14 @@ $WRANGLER d1 migrations apply "$DB_NAME" --remote
 
 # --- 3. R2 bucket ---------------------------------------------------------
 say "R2 bucket ($BUCKET_NAME)"
-$WRANGLER r2 bucket create "$BUCKET_NAME" 2>/dev/null && echo "  created" \
-  || echo "  already exists, skipping"
+# 10004 is R2's "bucket already exists, and you own it"; anything else is a real error.
+if out="$($WRANGLER r2 bucket create "$BUCKET_NAME" 2>&1)"; then
+  echo "  created"
+elif grep -qF '[code: 10004]' <<<"$out"; then
+  echo "  already exists, skipping"
+else
+  echo "Could not create the bucket:"; echo "$out"; exit 1
+fi
 
 # --- 4. secrets (piped via stdin — never echoed to a file) ----------------
 put_secret() {  # name  value
@@ -120,9 +126,29 @@ say "Secrets"
 # Snapshot the secrets already set, so a re-run NEVER silently rotates one.
 # Rotating AUTH_SECRET invalidates every session; rotating the key that encrypts
 # stored Mega credentials makes them unreadable. Both are set only if missing.
-existing_secrets="$($WRANGLER secret list 2>/dev/null || echo '[]')"
+# A failed lookup must abort: treating it as "none set" would overwrite live ones.
+secrets_failed() {
+  echo "$secret_list"
+  echo "Could not list the Worker's secrets — no secrets changed, nothing deployed."
+  echo "Check your connection and login, then run this again."
+  exit 1
+}
+if secret_list="$($WRANGLER secret list 2>&1)"; then
+  # One name per line. The regex skips any non-JSON lines around the array.
+  existing_secrets="$(printf '%s\n' "$secret_list" | node -e '
+    const out = require("fs").readFileSync(0, "utf8");
+    const secrets = JSON.parse(out.match(/^\[(\]|\r?\n[\s\S]*?^\])/m)[0]);
+    if (!secrets.every((s) => s.name)) throw new Error("unexpected secret list output");
+    for (const s of secrets) console.log(s.name);
+  ' 2>/dev/null)" || secrets_failed
+elif grep -qE 'Worker "[^"]+" not found\.' <<<"$secret_list"; then
+  existing_secrets=""  # first run: `secret put` below creates the Worker
+else
+  secrets_failed
+fi
 has_secret() {  # name
-  printf '%s' "$existing_secrets" | grep -q "\"name\"[[:space:]]*:[[:space:]]*\"$1\""
+  # No pipe: with pipefail, grep -q exiting early can make a match look like a miss.
+  grep -qxF "$1" <<<"$existing_secrets"
 }
 
 # AUTH_SECRET: the trust anchor. Set once; offer a strong random default.
@@ -144,7 +170,13 @@ if has_secret ENCRYPTION_SECRET; then
   echo "  ENCRYPTION_SECRET already set — leaving it untouched"
 else
   enc_gen="$(openssl rand -base64 32 2>/dev/null || head -c 32 /dev/urandom | base64)"
-  read -r -p "ENCRYPTION_SECRET (Enter = generate; leave unset to reuse AUTH_SECRET): " enc_secret || true
+  # The snapshot predates this run, so this is true only on an existing setup.
+  if has_secret AUTH_SECRET; then
+    echo "  WARNING: this setup already encrypts saved cloud logins and OMDb/TMDB keys with"
+    echo "  AUTH_SECRET. Setting ENCRYPTION_SECRET now makes them all unreadable, and they"
+    echo "  must be entered again. Press Enter at both prompts to leave it unset."
+  fi
+  read -r -p "ENCRYPTION_SECRET (Enter = no value; the next prompt offers to generate one): " enc_secret || true
   if [ -n "${enc_secret:-}" ]; then
     put_secret ENCRYPTION_SECRET "$enc_secret"
   else

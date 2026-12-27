@@ -228,7 +228,9 @@ hostname is in git and an untouched clone deploys to
 `<name>.<subdomain>.workers.dev`), applies `schema.sql`, sets `AUTH_SECRET`
 and (optionally) `ENCRYPTION_SECRET` **via stdin — never the dashboard**, then
 builds the frontend and deploys. It's re-runnable (existing resources are
-detected and skipped), so it doubles as a rotate-a-secret tool.
+detected and skipped); secrets already set are left untouched, so rotate one with
+`npx wrangler secret put <NAME>`, after reading the ROTATION CAVEAT at the top of
+`setup.sh`.
 
 The equivalent manual steps:
 
