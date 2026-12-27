@@ -138,10 +138,10 @@
 
     <ConfirmDialog
       v-if="replaceAsk"
-      title="Unsynced changes will be lost"
+      :title="replaceAsk.title"
       :message="replaceAsk.message"
-      confirm-label="Import and discard them"
-      danger
+      :confirm-label="replaceAsk.confirmLabel"
+      :danger="replaceAsk.danger"
       @confirm="replaceAsk.settle(true)"
       @cancel="replaceAsk.settle(false)"
     />
@@ -328,26 +328,36 @@ async function applyPath() {
   refresh();
 }
 
-/** Open "this discards edits" question, or null. */
-const replaceAsk = ref<{ message: string; settle: (ok: boolean) => void } | null>(null);
+/** Open "this replaces a library" question, or null. */
+const replaceAsk = ref<{
+  title: string; message: string; confirmLabel: string; danger: boolean; settle: (ok: boolean) => void;
+} | null>(null);
 
 // Set once a library was opened over this panel: it may be the one to replace.
 let gone = false;
 onBeforeUnmount(() => { gone = true; });
 
 /** Importing replaces the library already linked to this file; ask first when
- *  that one holds edits the cloud file does not. */
+ *  that one holds edits the cloud file does not, or may hold letters it can't. */
 async function mayReplace(f: CloudAmcFile, linked: CatalogRow[]): Promise<boolean> {
-  const dirty = linked.filter((c) => c.content_rev > c.synced_rev);
-  if (!dirty.length) return true;
-  const names = dirty.map((c) => `"${c.name || "(untitled)"}"`).join(", ");
-  const pending = dirty.reduce((n, c) => n + c.content_rev - c.synced_rev, 0);
+  const legacy = linked.some((c) => c.text_encoding !== "utf-8");
+  const pending = linked.reduce((n, c) => n + Math.max(0, c.content_rev - c.synced_rev), 0);
+  if (!pending && !legacy) return true;
+  const names = linked.map((c) => `"${c.name || "(untitled)"}"`).join(", ");
   try {
     return await new Promise<boolean>((resolve) => {
       replaceAsk.value = {
+        title: pending ? "Unsynced changes will be lost" : "Replace library",
+        confirmLabel: pending ? "Import and discard them" : "Import",
+        danger: pending > 0,
         message:
-          `Importing "${f.name}" replaces ${names}, which has ${pending} ` +
-          `change${pending === 1 ? "" : "s"} that were never synced to the cloud.`,
+          `Importing "${f.name}" replaces ${names}.` +
+          (pending
+            ? ` ${pending} change${pending === 1 ? " was" : "s were"} never synced to the cloud.`
+            : "") +
+          (legacy
+            ? ' Letters that the .amc file can\'t store come back as their replacement (such as "a" for "ā").'
+            : ""),
         settle: resolve,
       };
     });

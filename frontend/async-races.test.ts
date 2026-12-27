@@ -1171,6 +1171,37 @@ describe("closing the tab", () => {
     tx.end();
   });
 
+  it.each([
+    ["utf-8", 0, null],
+    ["windows-1252", 0, { title: "Replace library", confirmLabel: "Import", danger: false, letters: true }],
+    ["utf-8", 2, { title: "Unsynced changes will be lost", confirmLabel: "Import and discard them", danger: true, letters: false }],
+    ["windows-1252", 2, { title: "Unsynced changes will be lost", confirmLabel: "Import and discard them", danger: true, letters: true }],
+  ])("a cloud import over a %s library with %i unsynced changes asks: %j", async (text_encoding, pending, asks) => {
+    const row = { ...catalog, text_encoding, content_rev: 3, synced_rev: 3 - pending };
+    const clean = { ...catalog, name: "other", text_encoding: "utf-8", content_rev: 3, synced_rev: 3 };
+    const pull = vi.fn(async () => "new");
+    const { s, unmount } = mount(await loadSfc("./CloudSync.vue", {
+      vue: Vue, "./connector": connectors, "./wakelock": { withWakeLock },
+      "./cloud": { ...realCloud, loadCloudConfig: async () => {}, linkedLibraries: async () => [row, clean], pull },
+    }), {});
+    for (const ok of [false, true]) {
+      pull.mockClear();
+      const importing = s.pullFile({ name: "a.amc" });
+      await settle();
+      if (asks) {
+        const { letters, ...dialog } = asks;
+        expect(s.replaceAsk).toMatchObject(dialog);
+        expect(s.replaceAsk.message).toContain('replaces "lib", "other".');
+        expect(s.replaceAsk.message.includes("as their replacement")).toBe(letters);
+        expect(s.replaceAsk.message.includes("2 changes were never synced")).toBe(asks.danger);
+        s.replaceAsk.settle(ok);
+      }
+      await importing;
+      expect(pull).toHaveBeenCalledTimes(ok || !asks ? 1 : 0);
+    }
+    unmount();
+  });
+
   it("shows what it would do for as long as an import runs, not for a push", async () => {
     const none = { default: () => null };
     const comp = await loadSfc("./CatalogsView.vue", {

@@ -74,8 +74,7 @@ were read. Only the first can be overridden, by the user in the libraries list
 file is named "INCOMPLETE - …", and the marker stays, so pushes stay refused.
 Known limit: a push writes replacements for letters the file's codepage lacks
 (CLAUDE.md rule 5) and still counts as synced, so taking the cloud file back later
-loses the originals; the re-import and conflict dialogs say so, an import from the
-Cloud sync panel does not.
+loses the originals. The re-import, conflict and Cloud sync import dialogs say so.
 A first push (`pushAdoptingOrigin`) refuses an existing target unless the user
 confirmed the overwrite. Known limit: a remote change during the upload itself is
 still overwritten. If a later sync was recorded meanwhile, the overtaken push's
