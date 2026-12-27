@@ -15,6 +15,7 @@ import PrimeVue from "primevue/config";
 import InputText from "primevue/inputtext";
 import * as fields from "./fields";
 import * as syncstatus from "./syncstatus";
+import { cf as realCf } from "./api";
 
 const { nextTick, reactive, h, createRenderer } = Vue;
 
@@ -43,7 +44,8 @@ function mount(comp: Vue.Component, props: Record<string, unknown>) {
   const app = renderer.createApp({ render: () => (vnode = h(c, { ...props })) });
   app.mount({});
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return { s: (vnode.component as any).setupState as any, unmount: () => app.unmount() };
+  const c0 = vnode.component as any;
+  return { s: c0.setupState as any, exposed: () => c0.exposed, unmount: () => app.unmount() };
 }
 
 function deferred<T>() {
@@ -164,7 +166,7 @@ describe("MovieDetail", () => {
     expect((cf.setPictureFromUrl.mock.calls[0] as unknown[])[0]).toMatchObject({ id: "A" });
     expect(s.form).toMatchObject({ id: "B", poster_key: null });
     expect(s.posterSrc).toBe("");
-    expect(props.onChanged).toHaveBeenCalledWith(5);
+    expect(props.onChanged).toHaveBeenCalledWith({ ...film("A", { poster_key: "keyA" }), content_rev: 5 });
   });
 
   it("uploads a file to the film it was picked for", async () => {
@@ -177,7 +179,7 @@ describe("MovieDetail", () => {
     await settle();
     expect((cf.setPicture.mock.calls[0] as unknown[])[0]).toMatchObject({ id: "A" });
     expect(s.form).toMatchObject({ id: "B", poster_key: null });
-    expect(props.onChanged).toHaveBeenCalledWith(5);
+    expect(props.onChanged).toHaveBeenCalledWith(expect.objectContaining({ id: "A", content_rev: 5 }));
   });
 
   it("ignores a late load, and shows no film when the load fails", async () => {
@@ -216,6 +218,17 @@ describe("MovieDetail", () => {
     expect(s.dirty).toBe(true);
     // A poster change persists on its own; a save must not send a stale key.
     expect((cf.updateMovie.mock.calls[0] as unknown[])[1]).not.toHaveProperty("poster_key");
+  });
+
+  it("exposes a failed save's error until a save succeeds", async () => {
+    const { s, cf, exposed } = await setup();
+    s.form.original_title = "x";
+    await settle();
+    cf.updateMovie.mockRejectedValueOnce(new Error("500"));
+    expect(await s.save()).toBe(false);
+    expect(exposed().error.value).toBe("500");
+    expect(await s.save()).toBe(true);
+    expect(exposed().error.value).toBe("");
   });
 
   it("a plain save ends clean and leaves untouched custom values as stored", async () => {
@@ -262,7 +275,7 @@ describe("MovieDetail", () => {
     d.resolve({ ...film("A"), content_rev: 2 });
     await settle();
     expect(s.form).toMatchObject({ id: "B", original_title: "film B" });
-    expect(props.onChanged).toHaveBeenCalledWith(2);
+    expect(props.onChanged).toHaveBeenCalledWith({ ...film("A"), content_rev: 2 });
   });
 
   it("reports a delete under the deleted film's id, even after unmount", async () => {
@@ -296,9 +309,10 @@ async function mountList(over: Record<string, unknown> = {}, settingsApi: object
     "./cloud": { transfers: {}, syncCatalogToOrigin: sync, RemoteMovedError },
   });
   const onChanged = vi.fn();
-  const { s, unmount } = mount(comp, { catalog, onChanged });
+  const props = reactive({ catalog, onChanged });
+  const { s, unmount } = mount(comp, props);
   await settle();
-  return { s, cf, api, goBack, onChanged, unmount };
+  return { s, cf, api, goBack, onChanged, unmount, props };
 }
 
 describe("MovieListView conflict resolution", () => {
@@ -349,6 +363,187 @@ describe("MovieListView conflict resolution", () => {
     expect(goBack).not.toHaveBeenCalled();
     s.onDeleted("B", 5);
     expect(goBack).toHaveBeenCalledOnce();
+  });
+});
+
+describe("one film's change updates the list without reloading it", () => {
+  const ids = (s: { sorted: { id: string }[] }) => s.sorted.map((m) => m.id);
+  const saved = (id: string, rev: number, over: object = {}) => ({ ...film(id, { extras: [{}] }), ...over, content_rev: rev });
+  const rows = (...ids: string[]) => ids.map((id) => { const { extras: _e, ...row } = film(id); return row; });
+
+  async function setup(over: object = {}) {
+    const m = await mountList({ listMovies: vi.fn(async () => rows("A", "B")), ...over });
+    m.cf.listMovies.mockClear();
+    return m;
+  }
+
+  it("a save, a create and a delete never call listMovies", async () => {
+    const { s, cf } = await setup({
+      createMovie: vi.fn(async () => ({ ...film("N", { number: 2 }), content_rev: 5 })),
+      setPictureFromUrl: vi.fn(async () => saved("N", 6, { number: 2, poster_key: "k" })),
+    });
+    s.onRow(saved("A", 4, { original_title: "new" }));
+    expect(s.movies.find((m: { id: string }) => m.id === "A").original_title).toBe("new");
+    await s.doCreate({}, "http://x/p.jpg");
+    expect(ids(s)).toEqual(["N", "B", "A"]);
+    expect(s.movies[0].poster_key).toBe("k");
+    for (const m of s.movies) {
+      expect(m).not.toHaveProperty("extras");
+      expect(m).not.toHaveProperty("content_rev");
+    }
+    s.onDeleted("B", 7);
+    expect(ids(s)).toEqual(["N", "A"]);
+    expect(s.contentRev).toBe(7);
+    expect(cf.listMovies).not.toHaveBeenCalled();
+  });
+
+  it("sorts a changed film like the server: number, shown title, id", async () => {
+    const { s } = await setup();
+    s.onRow(saved("A", 4, { translated_title: "Zed" }));
+    expect(ids(s)).toEqual(["B", "A"]);
+    s.onRow(saved("A", 5, { translated_title: "FILM B" }));
+    expect(ids(s)).toEqual(["A", "B"]);
+    s.onRow(saved("B", 6, { number: 9 }));
+    expect(ids(s)).toEqual(["B", "A"]);
+  });
+
+  it("an older response arriving last changes neither the row nor the revision", async () => {
+    const { s } = await setup();
+    s.onRow(saved("A", 5, { original_title: "a new", poster_key: "new" }));
+    s.onRow(saved("A", 4, { original_title: "a new", poster_key: "old" }));
+    expect(s.movies[0]).toMatchObject({ original_title: "a new", poster_key: "new" });
+    expect(s.contentRev).toBe(5);
+  });
+
+  it("ignores a film that is no longer in the list", async () => {
+    const { s } = await setup();
+    s.onDeleted("A", 5);
+    s.onRow(saved("A", 4));
+    s.onRow(saved("X", 6));
+    expect(ids(s)).toEqual(["B"]);
+  });
+
+  it("unsaved edits survive a poster change, and Discard goes back to the stored row", async () => {
+    const { s, cf } = await setup();
+    s.openDetail("A");
+    s.detailRef = { dirty: true, discard() { this.dirty = false; } };
+    s.applyLive({ id: "A", original_title: "typed" });
+    s.onRow(saved("A", 4, { poster_key: "k" }));
+    s.applyLive({ id: "A", original_title: "typed more" });
+    s.onRow(saved("B", 5));
+    expect(s.movies[0]).toMatchObject({ original_title: "typed more", poster_key: "k" });
+    s.confirmDiscard();
+    expect(s.movies[0]).toMatchObject({ original_title: "film A", poster_key: "k" });
+    expect(cf.listMovies).not.toHaveBeenCalled();
+  });
+
+  it("Discard after a failed save reloads: the save may have been stored", async () => {
+    const { s, cf } = await setup();
+    s.openDetail("A");
+    s.detailRef = { dirty: true, error: "update movie -> 500", discard() { this.dirty = false; } };
+    s.applyLive({ id: "A", original_title: "typed" });
+    cf.listMovies.mockResolvedValue([film("A", { original_title: "stored" })]);
+    s.confirmDiscard();
+    await settle();
+    expect(s.movies[0].original_title).toBe("stored");
+    expect(cf.listMovies).toHaveBeenCalledOnce();
+  });
+
+  it("a libraries list read before a save does not lower the revision", async () => {
+    const { s, props } = await setup();
+    s.onRow(saved("A", 5));
+    props.catalog = { ...catalog, content_rev: 4 };
+    await settle();
+    expect(s.contentRev).toBe(5);
+    props.catalog = { ...catalog, content_rev: 6 };
+    await settle();
+    expect(s.contentRev).toBe(6);
+  });
+
+  it("Discard after a reload goes back to the reloaded row", async () => {
+    const { s, cf } = await setup();
+    s.openDetail("A");
+    s.detailRef = { dirty: true, discard() { this.dirty = false; } };
+    s.applyLive({ id: "A", original_title: "typed" });
+    cf.listMovies.mockResolvedValue([film("A", { original_title: "elsewhere" })]);
+    await s.refresh();
+    expect(s.movies[0].original_title).toBe("typed");
+    s.confirmDiscard();
+    expect(s.movies[0].original_title).toBe("elsewhere");
+  });
+
+  it("a full list requested before the change is loaded again, not shown", async () => {
+    const { s, cf } = await setup();
+    const old = deferred<unknown>();
+    cf.listMovies.mockReturnValueOnce(old.promise);
+    void s.refresh();
+    cf.listMovies.mockResolvedValue([film("A", { original_title: "new" }), film("B")]);
+    s.onRow(saved("A", 4, { original_title: "new" }));
+    await settle();
+    old.resolve(rows("A", "B"));
+    await settle();
+    expect(s.movies[0].original_title).toBe("new");
+    expect(cf.listMovies).toHaveBeenCalledTimes(2);
+  });
+
+  it("a create that a full list overtook reloads instead of adding its row", async () => {
+    const d = deferred<unknown>();
+    const { s, cf } = await setup({ createMovie: vi.fn(() => d.promise) });
+    const creating = s.doCreate({}, "");
+    await s.refresh();
+    cf.listMovies.mockResolvedValue(rows("R"));
+    d.resolve({ ...film("N"), content_rev: 4 });
+    await creating;
+    expect(ids(s)).toEqual(["R"]);
+  });
+
+  it("a save that finishes after the workspace closed still reaches the libraries list", async () => {
+    const { s, onChanged, unmount } = await setup();
+    unmount();
+    s.onRow(saved("A", 4));
+    expect(onChanged).toHaveBeenCalledOnce();
+  });
+});
+
+describe("listMovies while films change between its pages", () => {
+  /** Serves `films` in pages; `between(n)` runs after request n. */
+  function serve(films: { id: string }[], between: (n: number) => void) {
+    let n = 0;
+    const fetch = vi.fn(async (path: string) => {
+      const q = new URL(path, "http://x").searchParams;
+      const [limit, offset] = [Number(q.get("limit")), Number(q.get("offset"))];
+      const res = Response.json({ movies: films.slice(offset, offset + limit), total: films.length });
+      between(++n);
+      return res;
+    });
+    vi.stubGlobal("fetch", fetch);
+    return fetch;
+  }
+  const many = () => Array.from({ length: 1100 }, (_, i) => ({ id: `f${i}` }));
+  const load = async () => (await realCf.listMovies("c")).map((m) => m.id);
+
+  it("reads an unchanged library once", async () => {
+    const films = many();
+    const fetch = serve(films, () => {});
+    expect(await load()).toEqual(films.map((m) => m.id));
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ["a delete", (f: { id: string }[]) => { f.splice(3, 1); }],
+    ["a film moving to a later page", (f: { id: string }[]) => { f.splice(900, 0, ...f.splice(3, 1)); }],
+    ["a film moving to an earlier page", (f: { id: string }[]) => { f.splice(3, 0, ...f.splice(900, 1)); }],
+  ])("starts over after %s", async (_name, change) => {
+    const films = many();
+    serve(films, (n) => { if (n === 1) change(films); });
+    expect(await load()).toEqual(films.map((m) => m.id));
+  });
+
+  it("gives up restarting when the library never stops changing", async () => {
+    const films = many();
+    const fetch = serve(films, () => { films.shift(); });
+    expect((await load()).length).toBeGreaterThan(1000);
+    expect(fetch.mock.calls.length).toBeLessThan(10);
   });
 });
 

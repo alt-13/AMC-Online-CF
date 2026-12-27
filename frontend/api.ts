@@ -199,22 +199,29 @@ export const cf = {
 
   // Walk the server's bounded pages and return the full list, so callers keep the
   // simple "all movies in memory" model (instant client-side search) while the
-  // Worker never runs one unbounded query.
+  // Worker never runs one unbounded query. A change between two pages shifts the
+  // offsets, which skips or repeats a film: start over, but at most twice.
   listMovies: async (
     id: string,
     onProgress?: (loaded: number, total: number) => void,
   ): Promise<MovieRow[]> => {
     const PAGE = 500;
-    const all: MovieRow[] = [];
-    for (let offset = 0; ; offset += PAGE) {
-      const res = await jget<{ movies: MovieRow[]; total: number }>(
-        `/api/catalog/${encodeURIComponent(id)}/movies?limit=${PAGE}&offset=${offset}`,
-      );
-      all.push(...res.movies);
-      onProgress?.(all.length, res.total);
-      if (res.movies.length < PAGE || all.length >= res.total) break;
+    for (let restarts = 0; ; restarts++) {
+      const all = new Map<string, MovieRow>();
+      let total: number | undefined;
+      for (let offset = 0; ; offset += PAGE) {
+        const res = await jget<{ movies: MovieRow[]; total: number }>(
+          `/api/catalog/${encodeURIComponent(id)}/movies?limit=${PAGE}&offset=${offset}`,
+        );
+        for (const m of res.movies) all.set(m.id, m);
+        const read = offset + res.movies.length;
+        const last = res.movies.length < PAGE || read >= res.total;
+        const shifted = res.total !== (total ??= res.total) || all.size < read || (last && read !== total);
+        if (shifted && restarts < 2) break;
+        onProgress?.(all.size, res.total);
+        if (last) return [...all.values()];
+      }
     }
-    return all;
   },
 
   getMovie: (id: string) => jget<MovieRow & { extras: Extra[] }>(`/api/movies/${encodeURIComponent(id)}`),

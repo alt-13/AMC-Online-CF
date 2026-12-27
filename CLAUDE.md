@@ -79,7 +79,7 @@ export:   browser: GET bundle(D1) → fetch posters(R2) → rowsToCatalog → se
 │   ├── tmdb.ts         ← TMDB watch providers (JustWatch data): pure parseFind/parseProviders/parseServiceList + fetchProviders/fetchServiceList
 │   ├── extinfo.ts      ← ExtInfo type + 7-day TTL for the display-only ratings/streaming cache
 │   ├── movie-new.ts    ← newMovieRow: build a full movie row from an edit patch (next-number create)
-│   └── db.ts           ← prepared-statement D1 helpers (Env binding lives here) + user_cloud + user_settings + generic per-user api keys (getApiKey/setApiKey: omdb, tmdb) + ext_info cache (getExtInfo/putExtInfo) + SORT_TITLE_SQL (listMovies MUST order by it verbatim, else idx_movies_sort is ignored; 0004 dropped movies.sort_title)
+│   └── db.ts           ← prepared-statement D1 helpers (Env binding lives here) + user_cloud + user_settings + generic per-user api keys (getApiKey/setApiKey: omdb, tmdb) + ext_info cache (getExtInfo/putExtInfo) + SORT_TITLE_SQL (listMovies MUST order by it verbatim, else idx_movies_sort is ignored; MovieListView.sortsBefore mirrors that order; 0004 dropped movies.sort_title)
 ├── browser/
 │   ├── import.ts       ← importAmcFile(file, opts): parse, upload posters, chunked row commit
 │   ├── export.ts       ← exportAmcFile/downloadAmcFile: fetch bundle, rebuild, download
@@ -118,7 +118,7 @@ export:   browser: GET bundle(D1) → fetch posters(R2) → rowsToCatalog → se
 │   ├── CloudSync.vue       ← provider picker + connect + list + import; auto-reconnect
 │   ├── CatalogImport.vue   ← drag/drop upload with poster+row progress
 │   ├── CatalogsView.vue    ← top-level screen: import, list catalogs, export/→Mega, drill into a library
-│   ├── MovieListView.vue   ← two-pane workspace for one catalog: virtualized PrimeVue DataTable (search, watched/watchlist filter, create, field-settings) + MovieDetail; lazy-loaded chunk
+│   ├── MovieListView.vue   ← two-pane workspace for one catalog: virtualized PrimeVue DataTable (search, watched/watchlist filter, create, field-settings) + MovieDetail; one film's change is patched into the list from the mutation response (`land`), never a full `listMovies` (D1 row reads); lazy-loaded chunk
 │   ├── MovieDetail.vue     ← edit one movie: poster (upload/URL/OMDb), every field (visibility-aware), custom fields, delete
 │   ├── ConflictDialog.vue  ← the remote moved (and maybe the library too): pick push/pull, with an opt-in remote compare
 │   ├── OmdbDialog.vue      ← search IMDb, pick a title, fetch OMDb → patch + poster URL

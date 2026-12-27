@@ -227,7 +227,7 @@
         :siblings="movies"
         @back="requestClose"
         :on-deleted="onDeleted"
-        :on-changed="refresh"
+        :on-changed="onRow"
         @live="applyLive"
         @open-settings="settingsOpen = true"
       />
@@ -299,7 +299,7 @@ import Column from "primevue/column";
 import InputText from "primevue/inputtext";
 import Button from "primevue/button";
 import {
-  cf, settings as settingsApi, type CatalogRow, type MovieRow, type CustomFieldDefRow,
+  cf, settings as settingsApi, type CatalogRow, type MovieRow, type CustomFieldDefRow, type Extra,
 } from "./api";
 import MovieDetail from "./MovieDetail.vue";
 import SettingsDialog from "./SettingsDialog.vue";
@@ -325,7 +325,7 @@ const props = defineProps<{
   // Lets the parent (CatalogsView) re-point `openCatalog` at a fresh row —
   // synced_rev only ever arrives on the prop, so without this the sync button
   // would stay visible after a successful push. A callback prop, not an emit:
-  // Vue drops an emit from an unmounted component (see refresh).
+  // Vue drops an emit from an unmounted component (see land).
   onChanged: () => void;
 }>();
 const emit = defineEmits<{
@@ -353,7 +353,7 @@ const bulkOpen = ref(false);
 // depends on it — so mutation responses carry the new content_rev and we track
 // it here rather than re-fetching the catalog row after every save.
 const contentRev = ref(props.catalog.content_rev);
-watch(() => props.catalog.content_rev, (v) => { contentRev.value = v; });
+watch(() => props.catalog.content_rev, (v) => noteRev(v)); // may be read before a newer save
 
 /** The catalog row as the button should see it: prop fields, live revision. */
 const liveCatalog = computed<CatalogRow>(() => ({
@@ -469,11 +469,12 @@ async function confirmSave() {
   finishConfirm();
 }
 function confirmDiscard() {
+  // A failed save may still have been stored (only its response was lost).
+  const unsure = !!detailRef.value?.error;
   detailRef.value?.discard();
-  // Drop any optimistic edits and refetch so the row reverts to server truth
-  // (discard() cleared `dirty`, so refresh won't re-apply the stale livePatch).
+  dropLive();
   livePatch = null;
-  void refresh();
+  if (unsure) reload();
   finishConfirm();
 }
 function confirmCancel() {
@@ -698,6 +699,8 @@ onBeforeUnmount(() => {
 // Only the newest list / field-definition response may land: an older one can
 // still carry the rows a "Take remote" has replaced.
 let listGen = 0;
+// The generation `movies` came from. Not listGen: that list is still loading, or failed.
+let listShown = 0;
 let defsGen = 0;
 let rowsReplaced = false;
 
@@ -718,7 +721,7 @@ async function load() {
       else error.value = SETTINGS_NOT_LOADED;
     }
     if (dGen === defsGen) defs.value = info.custom_field_defs;
-    if (gen === listGen) movies.value = list;
+    if (gen === listGen) showList(list);
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
@@ -727,27 +730,110 @@ async function load() {
 }
 
 // Optimistic list sync from the open detail form. `livePatch` holds the last
-// snapshot the detail pushed so a refetch (e.g. triggered by an immediate poster
-// save) doesn't overwrite still-unsaved text edits with server truth — we
-// re-apply it while the detail reports itself dirty. A clean detail (just
-// saved / discarded) skips the re-apply, letting the server data win.
+// snapshot the detail pushed so a server row (e.g. from an immediate poster
+// save) doesn't overwrite still-unsaved text edits — we re-apply it while the
+// detail reports itself dirty. A clean detail (just saved / discarded) skips the
+// re-apply, letting the server data win.
 let livePatch: (Partial<MovieRow> & { id: string }) | null = null;
+/** The edited film's row as the server has it, so Discard needs no refetch. */
+let serverRow: MovieRow | null = null;
 
 function applyLive(patch: Partial<MovieRow> & { id: string }) {
   livePatch = patch;
   const row = movies.value.find((mv) => mv.id === patch.id);
-  if (row) Object.assign(row, patch);
+  if (!row) return;
+  if (serverRow?.id !== row.id) serverRow = { ...row };
+  Object.assign(row, patch);
 }
 
-async function refresh(contentRevFromMutation?: number) {
+/** Put the edited film's row back to server truth. */
+function dropLive() {
+  const row = movies.value.find((mv) => mv.id === serverRow?.id);
+  if (row) Object.assign(row, serverRow);
+}
+
+/** `movies` holds server truth again: remember it, then re-apply unsaved edits. */
+function restoreLive() {
+  const row = movies.value.find((mv) => mv.id === livePatch?.id);
+  serverRow = row ? { ...row } : null;
+  if (row && detailRef.value?.dirty) Object.assign(row, livePatch);
+}
+
+function showList(list: MovieRow[]) {
+  listShown = listGen;
+  movies.value = list;
+  restoreLive();
+}
+
+/** The order listMovies returns (SQLite's lower() folds ASCII only). */
+function sortsBefore(a: MovieRow, b: MovieRow): boolean {
+  if (a.number !== b.number) return a.number > b.number;
+  const [x, y] = [a, b].map((m) =>
+    (m.translated_title || m.original_title).replace(/[A-Z]+/g, (s) => s.toLowerCase()));
+  return x === y ? a.id < b.id : x < y;
+}
+
+function placeRow(id: string, row: MovieRow | null, created: boolean) {
+  const list = movies.value;
+  const i = list.findIndex((mv) => mv.id === id);
+  if (i < 0 && !created) return; // no longer in the list
+  if (i >= 0) {
+    if (row) row = Object.assign(list[i], row);
+    list.splice(i, 1);
+  }
+  if (!row) return;
+  const placed = row;
+  const at = list.findIndex((mv) => sortsBefore(placed, mv));
+  list.splice(at < 0 ? list.length : at, 0, placed);
+}
+
+// Film id -> content_rev of its newest row. Responses can arrive out of order,
+// but a row always includes every change up to its own revision.
+const rowRevs = new Map<string, number>();
+
+function noteRev(rev?: number) {
+  if (typeof rev === "number") contentRev.value = Math.max(contentRev.value, rev);
+}
+
+/** Show one film's stored change (`row` null = deleted) without a full reload. */
+function land(id: string, rev: number | undefined, row: MovieRow | null, created = false) {
   // A change that finished after the workspace was closed: the libraries list
   // was reloaded before it and would still call the library synced.
   if (unmounted) return props.onChanged();
-  if (typeof contentRevFromMutation === "number") contentRev.value = contentRevFromMutation;
+  noteRev(rev);
+  const known = rowRevs.get(id) ?? 0;
+  dropLive();
+  if ((rev ?? known) >= known) {
+    rowRevs.set(id, rev ?? known);
+    placeRow(id, row, created);
+  }
+  restoreLive();
+  // A list still loading may predate this change, and its pages may have
+  // shifted: start it over.
+  if (listShown !== listGen) reload();
+}
+
+/** A refresh nobody waits for: a failure shows under the list. */
+function reload() {
+  refresh().catch((e) => { error.value = e instanceof Error ? e.message : String(e); });
+}
+
+/** A mutation response: the film's full row, plus keys that list rows don't have. */
+function onRow(
+  { extras: _extras, content_rev, ...row }: MovieRow & { extras?: Extra[]; content_rev?: number },
+  created = false,
+) {
+  land(row.id, content_rev, row, created);
+}
+
+/** Reload every row: for changes to many films. One film's change goes to `land`. */
+async function refresh(contentRevFromMutation?: number) {
+  if (unmounted) return props.onChanged(); // as in land
+  noteRev(contentRevFromMutation);
   const gen = ++listGen;
   const list = await cf.listMovies(props.catalog.id);
   if (gen !== listGen || unmounted) return;
-  movies.value = list;
+  showList(list);
   if (rowsReplaced) {
     rowsReplaced = false;
     // The open film's id is gone: drop its edits (there is nothing to save them
@@ -756,12 +842,7 @@ async function refresh(contentRevFromMutation?: number) {
       livePatch = null;
       detailRef.value?.discard();
       goBack();
-      return;
     }
-  }
-  if (livePatch && detailRef.value?.dirty) {
-    const row = movies.value.find((mv) => mv.id === livePatch!.id);
-    if (row) Object.assign(row, livePatch);
   }
 }
 
@@ -834,21 +915,23 @@ async function confirmDupe() {
 async function doCreate(patch: Partial<MovieRow>, posterUrl: string) {
   creating.value = true;
   error.value = "";
+  const shown = listShown;
   try {
     const created = await cf.createMovie(props.catalog.id, patch);
     // The poster update is a second mutation and bumps the rev again — prefer
-    // its response when the poster attach succeeds, so contentRev reflects the
-    // later of the two rather than lagging by one.
-    let rev = created.content_rev;
+    // its response when the poster attach succeeds: it has the later row and rev.
+    let row = created;
     if (posterUrl) {
       try {
-        const withPoster = await cf.setPictureFromUrl(created, posterUrl);
-        if (typeof withPoster.content_rev === "number") rev = withPoster.content_rev;
+        row = await cf.setPictureFromUrl(created, posterUrl);
       } catch {
         /* text saved; poster is best-effort */
       }
     }
-    await refresh(rev);
+    if (listShown === shown) onRow(row, true);
+    // A list that landed meanwhile was paged while this film was being added
+    // (rows can repeat), or "Take remote" replaced the film with the rest.
+    else await refresh(row.content_rev);
     // Guarded here, not before the create: edits typed while it ran count too.
     guard(() => openDetail(created.id)); // jump straight into the editor
   } catch (e) {
@@ -859,7 +942,7 @@ async function doCreate(patch: Partial<MovieRow>, posterUrl: string) {
 }
 
 function onDeleted(id: string, deletedContentRev?: number) {
-  void refresh(deletedContentRev);
+  land(id, deletedContentRev, null);
   if (unmounted || selectedId.value !== id) return; // closed or switched while deleting
   // The movie is gone; clear any dirty flag so the Back below closes cleanly
   // instead of the guard re-prompting for edits that no longer have a target.

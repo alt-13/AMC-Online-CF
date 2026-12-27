@@ -591,9 +591,10 @@ const props = defineProps<{
   siblings: MovieRow[];
   // Callback props, not emits: Vue drops an emit from an unmounted component,
   // and an upload or delete can finish after the detail was closed.
-  /** The catalog's new revision, so the parent's sync button stays accurate
-   *  without re-fetching the catalog row after every save. */
-  onChanged: (contentRev?: number) => void;
+  /** The server's response to a change, unedited: the film's full row for the
+   *  list and the catalog's new revision for the sync button, so the parent
+   *  re-fetches neither. The film may no longer be the open one. */
+  onChanged: (row: MovieRow & { extras?: Extra[]; content_rev?: number }) => void;
   /** deleteMovie's response carries the new content_rev too (a delete is a
    *  mutation like any other). `id`: the film may no longer be the open one. */
   onDeleted: (id: string, contentRev?: number) => void;
@@ -606,8 +607,8 @@ const emit = defineEmits<{
   (e: "open-settings"): void;
   // Optimistic list sync: the fields the movie list renders, pushed on every
   // edit so the row mirrors the open form instantly — the same immediacy poster
-  // changes already have. The parent re-applies this over a server refetch while
-  // the detail is still dirty, so a poster-triggered refresh can't clobber
+  // changes already have. The parent re-applies this over a server row while
+  // the detail is still dirty, so a poster change can't clobber
   // unsaved text (this was the OMDb-fetch bug: poster synced, title didn't).
   (e: "live", patch: Partial<MovieRow> & { id: string }): void;
 }>();
@@ -932,10 +933,10 @@ async function save(): Promise<boolean> {
     // content_rev rides along on the update response so the workspace's sync
     // button stays accurate without a separate catalog refetch. Destructure it
     // out before merging so it never lands as a stray key on `form`.
-    const { extras: savedExtras, content_rev, poster_key: _key, pic_path: _path, ...movieOnly } =
-      await cf.updateMovie(id, patch);
+    const updated = await cf.updateMovie(id, patch);
+    const { extras: savedExtras, content_rev: _rev, poster_key: _key, pic_path: _path, ...movieOnly } = updated;
     if (form.id !== id) {
-      props.onChanged(content_rev); // stored, but another film is open now
+      props.onChanged(updated); // stored, but another film is open now
       return true;
     }
     // Whatever was typed while the request ran stays in the form, unsaved.
@@ -955,7 +956,7 @@ async function save(): Promise<boolean> {
       openSet.clear();
     }
     dirty.value = typed;
-    props.onChanged(content_rev);
+    props.onChanged(updated);
     await nextTick();
     hydrating.value = false;
     return !typed;
@@ -988,7 +989,7 @@ function onBeforeUnload(e: BeforeUnloadEvent) {
 }
 window.addEventListener("beforeunload", onBeforeUnload);
 
-defineExpose({ dirty, save, discard });
+defineExpose({ dirty, error, save, discard });
 
 async function confirmDelete() {
   const id = form.id;
@@ -1058,7 +1059,7 @@ async function onFile(ev: Event) {
     await showPoster(film.id, updated.poster_key);
     if (film.poster_key) await cf.deleteLegacyPoster(film.poster_key);
     posterStatus(film, "");
-    props.onChanged(updated.content_rev);
+    props.onChanged(updated);
   } catch (e) {
     posterStatus(film, e instanceof Error ? e.message : String(e), true);
   } finally {
@@ -1093,7 +1094,7 @@ async function removePoster() {
     await showPoster(film.id, null);
     if (film.poster_key) await cf.deleteLegacyPoster(film.poster_key);
     posterStatus(film, "");
-    props.onChanged(updated.content_rev);
+    props.onChanged(updated);
   } catch (e) {
     posterStatus(film, e instanceof Error ? e.message : String(e), true);
   }
@@ -1106,7 +1107,7 @@ async function applyPosterUrl(url: string) {
     const updated = await cf.setPictureFromUrl(film, url);
     await showPoster(film.id, updated.poster_key);
     posterStatus(film, "");
-    props.onChanged(updated.content_rev);
+    props.onChanged(updated);
   } catch (e) {
     posterStatus(film, e instanceof Error ? e.message : String(e), true);
   }
