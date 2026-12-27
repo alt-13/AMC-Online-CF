@@ -322,7 +322,9 @@ provide. Consequences:
 - A changed poster **writes a new key and leaves the old object behind** — it may
   be shared by identical artwork, so no write path may delete it. Reclaim happens
   only in `POST /api/catalog/:id/gc-posters`, which skips objects younger than 1 h
-  (an import PUTs blobs before committing the rows referencing them).
+  (an import PUTs blobs before committing the rows referencing them) and refuses
+  while a re-import is unfinished; a re-import probes again once its films are in.
+  Known limit: a delete approved before `reimport-begin` can still land after that probe.
 - Legacy per-movie keys are never rewritten; both shapes coexist and `isBlobKey`
   decides the cache policy. `isBlobKey` rejects traversal via its explicit
   `includes("..")` guard, **not** the regex — keep the guard.

@@ -23,6 +23,10 @@ let token: string;
 let failOn: string | null;
 /** Objects per R2 list page. */
 let r2Page: number;
+/** Upload time R2 reports for every object. */
+let uploaded: Date;
+/** Runs once, right after the next R2 listing was read. */
+let afterList: (() => Promise<unknown>) | null;
 
 beforeEach(async () => {
   sql = new DatabaseSync(":memory:");
@@ -63,8 +67,11 @@ beforeEach(async () => {
       list: async ({ prefix, cursor = "" }: { prefix: string; cursor?: string }) => {
         const keys = [...store.keys()].filter((k) => k.startsWith(prefix) && k > cursor).sort();
         const page = keys.slice(0, r2Page);
+        const act = afterList;
+        afterList = null;
+        await act?.();
         return {
-          objects: page.map((key) => ({ key, uploaded: new Date() })),
+          objects: page.map((key) => ({ key, uploaded })),
           truncated: keys.length > page.length, cursor: page.at(-1),
         };
       },
@@ -73,6 +80,8 @@ beforeEach(async () => {
   token = await createAccessToken("s3cret", T, Math.floor(Date.now() / 1000));
   failOn = null;
   r2Page = 1000;
+  uploaded = new Date();
+  afterList = null;
 });
 
 const send: AuthedFetch = async (path, init = {}, extra = {}) => {
@@ -453,6 +462,84 @@ describe("re-import", () => {
     expect((await post(`/api/import/movies?catalogId=${id}&reimport=x`, { movies: [] })).status).toBe(400);
     expect((await post("/api/import/custom-field-defs", { catalogId: id, reimport: "x" })).status).toBe(400);
     expect((await state(id, { synced_rev: 99, reimport: "x" })).status).toBe(400);
+  });
+
+  describe("and the poster cleanup", () => {
+    const withPosters = library([film(1, "A", { picture: pic(1) }), film(2, "B", { picture: pic(2) })]);
+    const gc = (id: string) => send(`/api/catalog/${id}/gc-posters`, { method: "POST" });
+    /** A synced library whose posters, and one orphan (the poster `pic(3)`), are old. */
+    const aged = async () => {
+      const id = await synced(library([...withPosters.movies, film(3, "C", { picture: pic(3) })]));
+      await api(`/api/movies/${(await movies(id)).find((m: { number: number }) => m.number === 3).id}`, "DELETE");
+      uploaded = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      return id;
+    };
+
+    it.each([
+      ["before the films", "/api/import/movies", 1],
+      ["between the films", "/api/import/movies", 2],
+      ["between the poster check and the start", "/api/catalog/", 1],
+    ])("keeps every poster when it runs %s", async (_n, path, nth) => {
+      const id = await aged();
+      const next = amc(library([...withPosters.movies, film(3, "D", { picture: pic(3) })]));
+      let done = {};
+      await importBytes(next, {
+        reimportInto: id, chunkSize: 1, fetcher: before(path, nth, () => gc(id)),
+        onCommitted: (s: object) => { done = s; },
+      });
+      expect(store.size).toBe(3);
+      expect((await state(id, done)).status).toBe(200);
+      expect(deriveStatus(await listed(id)).kind).toBe("synced");
+      expect(await exported(id)).toEqual(next);
+    });
+
+    it("keeps the films, marked unfinished, when the second poster check and an upload fail", async () => {
+      const id = await aged();
+      let checks = 0;
+      const fetcher: AuthedFetch = async (p, ...rest) => {
+        if (p.startsWith("/api/import/existing-blobs") && ++checks === 2) return new Response("boom", { status: 500 });
+        if (p === "/api/import/poster") return new Response("boom", { status: 503 });
+        return send(p, ...rest);
+      };
+      const onCommitted = vi.fn();
+      await expect(importBytes(amc(withPosters), { reimportInto: id, chunkSize: 1, fetcher, onCommitted }))
+        .rejects.toThrow(/poster upload failed \(503\)/);
+      expect(onCommitted).not.toHaveBeenCalled();
+      expect(await movies(id)).toHaveLength(2);
+      expect((await listed(id)).content_hash).toBe("");
+      expect((await gc(id)).status).toBe(409);
+    });
+
+    it("still deletes only the orphan of a library that was never synced", async () => {
+      const id = await importBytes(amc(withPosters));
+      const [gone, kept] = await movies(id);
+      await api(`/api/movies/${gone.id}`, "DELETE");
+      uploaded = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      expect((await listed(id)).content_hash).toBeNull();
+      expect(await (await gc(id)).json()).toMatchObject({ deleted: 1 });
+      expect([...store.keys()]).toEqual([kept.poster_key]);
+    });
+
+    it("keeps every poster when the re-import begins during the sweep", async () => {
+      const id = await aged();
+      afterList = () => send(`/api/catalog/${id}/reimport-begin`, { method: "POST" });
+      expect((await gc(id)).status).toBe(409);
+      expect(store.size).toBe(3);
+    });
+
+    it("deletes nothing after a failed one, and only orphans once a retry finished", async () => {
+      const id = await aged();
+      failOn = "/api/import/movies";
+      await expect(importBytes(amc(withPosters), { reimportInto: id })).rejects.toThrow();
+      failOn = null;
+      expect((await gc(id)).status).toBe(409);
+      expect(store.size).toBe(3);
+      let done = {};
+      await importBytes(amc(withPosters), { reimportInto: id, onCommitted: (s: object) => { done = s; } });
+      expect((await state(id, done)).status).toBe(200);
+      expect(await (await gc(id)).json()).toMatchObject({ deleted: 1, next: null });
+      expect(await exported(id)).toEqual(amc(withPosters));
+    });
   });
 
   it("leaves the library alone when the new file is damaged", async () => {

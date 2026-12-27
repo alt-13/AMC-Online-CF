@@ -397,19 +397,22 @@ export async function setCatalogSourceRef(
     .run();
 }
 
-/** Every poster key this catalog's rows still point at (movies + extras).
- *  Short strings, one query — safe to hold in a Worker. */
-export async function referencedPosterKeys(env: Env, catalogId: string): Promise<Set<string>> {
-  const { results } = await env.DB.prepare(
-    `SELECT poster_key FROM movies WHERE catalog_id = ? AND poster_key IS NOT NULL
-     UNION
-     SELECT e.poster_key FROM movie_extras e
-       JOIN movies m ON m.id = e.movie_id
-      WHERE m.catalog_id = ? AND e.poster_key IS NOT NULL`,
-  )
-    .bind(catalogId, catalogId)
-    .all<{ poster_key: string }>();
-  return new Set((results ?? []).map((r) => r.poster_key));
+/** Every poster key this catalog's rows still point at (movies + extras), or null
+ *  while a re-import is unfinished: its rows are incomplete then. Read in one
+ *  transaction, so a re-import cannot begin or end between the two.
+ *  Short strings only — safe to hold in a Worker. */
+export async function referencedPosterKeys(env: Env, catalogId: string): Promise<Set<string> | null> {
+  const [unfinished, keys] = await env.DB.batch<{ poster_key: string }>([
+    env.DB.prepare(`SELECT 1 FROM catalogs WHERE id = ? AND content_hash = ''`).bind(catalogId),
+    env.DB.prepare(
+      `SELECT poster_key FROM movies WHERE catalog_id = ? AND poster_key IS NOT NULL
+       UNION
+       SELECT e.poster_key FROM movie_extras e
+         JOIN movies m ON m.id = e.movie_id
+        WHERE m.catalog_id = ? AND e.poster_key IS NOT NULL`,
+    ).bind(catalogId, catalogId),
+  ]);
+  return unfinished.results.length ? null : new Set(keys.results.map((r) => r.poster_key));
 }
 
 /** Delete a catalog. movies + custom_field_defs + extras cascade via FK;

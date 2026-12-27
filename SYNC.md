@@ -161,7 +161,7 @@ the per-user cloud config + remember-me.
 | `POST /api/catalogs/remote-state` | record a remote-check pass with no download. Fingerprint/size are stored only with `match`, and a `match` for a row without a baseline is ignored |
 | `POST /api/catalog/:id/reimport-begin?rev=&cursor=` | replace a catalog's contents in place: drop rows/defs, then page an R2 sweep (catalog row survives). With `rev` (optional, ignored with a `cursor`), 409 and nothing dropped unless `content_rev` still equals it. Bumps `content_rev`, clears the baseline and sets `differs`, so an unfinished re-import reads `conflict`. `content_hash = ''` marks it until a sync state is recorded; every push, "Push mine" included, is refused on it. Returns the token `reimport` for the writes that follow. The following `POST /api/import/custom-field-defs` also replaces the `.amc` header columns |
 | `POST /api/catalog/:id/supersede` | after a cloud re-pull, drop older catalogs sharing this `source_ref` |
-| `POST /api/catalog/:id/gc-posters?cursor=` | reclaim unreferenced poster blobs, one R2 list page per request |
+| `POST /api/catalog/:id/gc-posters?cursor=` | reclaim unreferenced poster blobs, one R2 list page per request; 409 while a re-import is unfinished (`content_hash = ''`) |
 
 Every paging route returns `next` and the browser loops it (`browser/sweep.ts`
 `sweepAll`) — a Worker has ~10 ms of CPU, so no unbounded sweep may live server

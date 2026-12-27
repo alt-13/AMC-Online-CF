@@ -174,7 +174,7 @@ All routes except `/api/auth/*` require `Authorization: Bearer <access_token>`.
 | `DELETE /api/movies/:id` | delete movie (+ its R2 posters) |
 | `GET /api/import/existing-blobs` | which content-addressed keys R2 already holds (skip re-upload) |
 | `POST /api/catalog/:id/reimport-begin?rev=&cursor=` | replace a catalog's contents in place (paged R2 sweep), 409 if `content_rev` is no longer `rev`; returns the token its later writes carry (SYNC.md); reads `conflict` until the re-import finishes |
-| `POST /api/catalog/:id/gc-posters?cursor=` | reclaim unreferenced poster blobs, one R2 list page per request |
+| `POST /api/catalog/:id/gc-posters?cursor=` | reclaim unreferenced poster blobs, one R2 list page per request; 409 while a re-import is unfinished (`content_hash = ''`) |
 | `POST /api/catalog/:id/source-ref` | adopt a cloud origin for a catalog that had none |
 | `POST /api/catalog/:id/sync-state` | record a push or re-import outcome (`synced_rev`, hash, fingerprint, size), 409 if a later sync or re-import overtook it |
 | `POST /api/catalogs/remote-state` | record a remote-check pass, no download |

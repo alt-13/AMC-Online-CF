@@ -672,14 +672,14 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
   //   Reclaim superseded poster blobs. Content addressing means a changed
   //   poster writes a NEW key and leaves the old object behind (it may be shared
   //   by identical artwork, so no write path may delete it) — this is where they
-  //   go.
+  //   go. 409 and nothing deleted while a re-import is unfinished: its blobs look
+  //   unreferenced until its rows are in.
   //
   //   One R2 list page per request, cursor returned for the browser to loop:
   //   a catalog can hold thousands of objects and a Worker has ~10 ms of CPU.
   if (seg[0] === "api" && seg[1] === "catalog" && seg[3] === "gc-posters" && m === "POST") {
     const cat = await db.getCatalog(env, t, seg[2]);
     if (!cat) return err(404, "catalog not found");
-    const referenced = await db.referencedPosterKeys(env, cat.id);
     const blobs = `${t}/${cat.id}/blobs/`;
     // An import PUTs blobs BEFORE committing the rows that reference them, so a
     // concurrent import would look like an orphan. Never touch anything recent.
@@ -688,6 +688,10 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
       prefix: blobs,
       cursor: url.searchParams.get("cursor") ?? undefined,
     });
+    // Read after the listing, right before the delete: a re-import may have begun
+    // since, or since the previous page.
+    const referenced = await db.referencedPosterKeys(env, cat.id);
+    if (!referenced) return err(409, "a re-import of this catalog is unfinished");
     const stale = listed.objects
       .filter((o) => !referenced.has(o.key) && o.uploaded.getTime() < cutoff)
       .map((o) => o.key);

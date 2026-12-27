@@ -13,7 +13,8 @@ import type { ImportJobResult, PosterJob } from "./amcjob";
 import { sweepAll } from "./sweep";
 import { serverError } from "./servererror";
 
-/** Progress stages an import reports, in the order they occur. */
+/** Progress stages an import reports, in the order they occur. A re-import can
+ *  return to "posters" after "rows", for posters deleted meanwhile. */
 export type ImportPhase = "reading" | "hashing" | "posters" | "rows";
 
 /** fetch() that applies the caller's auth headers and can refresh+retry on 401. */
@@ -279,6 +280,14 @@ export async function importAmcFile(file: Blob, opts: ImportOptions): Promise<st
       if (!res.ok) throw await stepFailed(`movie chunk ${i}`, res);
       committedRev++;
       opts.onProgress?.(Math.min(i + chunkSize, rows.movies.length), rows.movies.length, "rows");
+    }
+
+    // gc-posters may have deleted a skipped blob before reimport-begin made it stop,
+    // so look again and upload what is gone. Only now, so that a failure here leaves
+    // every film in place; the re-import still counts as unfinished.
+    if (reimport && posterJobs.length) {
+      const kept = await existingBlobKeys(send, catalogId);
+      await uploadPosters(send, posterJobs.filter((j) => !kept.has(j.key)), opts.onProgress);
     }
 
     opts.onCommitted?.({ synced_rev: committedRev, reimport: token });
