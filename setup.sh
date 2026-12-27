@@ -31,23 +31,45 @@ say() { printf '\n\033[1;33m▸ %s\033[0m\n' "$1"; }
 
 # --- 0. auth --------------------------------------------------------------
 say "Checking Cloudflare login"
-$WRANGLER whoami >/dev/null 2>&1 || $WRANGLER login
+# --json: plain `whoami` exits 0 even when logged out.
+$WRANGLER whoami --json >/dev/null 2>&1 || $WRANGLER login
 
 # --- 1. D1 database -------------------------------------------------------
 say "D1 database ($DB_NAME)"
-if grep -q 'REPLACE_WITH_d1_create_OUTPUT' wrangler.jsonc; then
-  # Create (or, if it already exists remotely, read back its id).
-  out="$($WRANGLER d1 create "$DB_NAME" 2>&1 || true)"
-  db_id="$(printf '%s' "$out" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -1)"
-  if [ -z "$db_id" ]; then
-    db_id="$($WRANGLER d1 info "$DB_NAME" 2>/dev/null | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -1)"
-  fi
+# The committed database_id belongs to whoever committed it, so check it against
+# the logged-in account. A failed lookup must abort: treating it as "missing"
+# would create a stray database and repoint wrangler.jsonc at it.
+cur_id="$(sed -n 's/.*"database_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' wrangler.jsonc)"
+lookup_failed() {
+  echo "$db_list"
+  echo "Could not list this account's D1 databases — nothing created, wrangler.jsonc unchanged."
+  echo "Check your connection and login; with several accounts, set CLOUDFLARE_ACCOUNT_ID."
+  exit 1
+}
+db_list="$($WRANGLER d1 list --json)" || lookup_failed
+# Prints the configured id if this account has it, else the id of the database
+# named $DB_NAME, else nothing. The regex skips any non-JSON lines around the array.
+db_id="$(printf '%s\n' "$db_list" | node -e '
+  const [, id, name] = process.argv;
+  const out = require("fs").readFileSync(0, "utf8");
+  const dbs = JSON.parse(out.match(/^\[(\]|\r?\n[\s\S]*?^\])/m)[0]);
+  if (!dbs.every((d) => d.uuid && d.name)) throw new Error("unexpected d1 list output");
+  const db = dbs.find((d) => d.uuid === id) || dbs.find((d) => d.name === name);
+  if (db) console.log(db.uuid);
+' -- "$cur_id" "$DB_NAME" 2>/dev/null)" || lookup_failed
+if [ -z "$db_id" ]; then
+  out="$($WRANGLER d1 create "$DB_NAME" 2>&1)" || { echo "Could not create the database:"; echo "$out"; exit 1; }
+  db_id="$(printf '%s' "$out" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -1 || true)"
   [ -n "$db_id" ] || { echo "Could not determine database_id:"; echo "$out"; exit 1; }
-  # Portable in-place edit (GNU + BSD sed).
-  sed -i.bak "s/REPLACE_WITH_d1_create_OUTPUT/$db_id/" wrangler.jsonc && rm -f wrangler.jsonc.bak
-  echo "  database_id -> $db_id"
+  echo "  created"
+fi
+if [ "$db_id" = "$cur_id" ]; then
+  echo "  $db_id already configured in wrangler.jsonc, skipping"
 else
-  echo "  already configured in wrangler.jsonc, skipping"
+  # Portable in-place edit (GNU + BSD sed).
+  sed -i.bak "s/\(\"database_id\"[[:space:]]*:[[:space:]]*\"\)[^\"]*\"/\1$db_id\"/" wrangler.jsonc && rm -f wrangler.jsonc.bak
+  grep -q "\"$db_id\"" wrangler.jsonc || { echo "Could not write database_id $db_id into wrangler.jsonc — add it by hand."; exit 1; }
+  echo "  database_id -> $db_id (was ${cur_id:-empty})"
 fi
 
 # --- 1b. custom domain (optional) -----------------------------------------

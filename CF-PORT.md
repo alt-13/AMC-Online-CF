@@ -217,7 +217,8 @@ encrypted at rest. See "OMDb key" below.
 ```
 
 `setup.sh` logs in if needed, creates the D1 database + R2 bucket, **writes the
-`database_id` into `wrangler.jsonc`**, prompts for an **optional custom domain**
+`database_id` into `wrangler.jsonc`** (replacing the committed one if your account
+doesn't have it), prompts for an **optional custom domain**
 (`wrangler.jsonc` commits its `routes` line commented out, so no operator's
 hostname is in git and an untouched clone deploys to
 `<name>.<subdomain>.workers.dev`), applies `schema.sql`, sets `AUTH_SECRET`
@@ -229,7 +230,7 @@ The equivalent manual steps:
 
 ```sh
 npm install                                  # frontend + worker build deps
-npx wrangler d1 create amc                  # paste database_id into wrangler.jsonc
+npx wrangler d1 create amc                  # put its id in wrangler.jsonc (replace the committed one)
 npx wrangler r2 bucket create amc-posters
 npx wrangler d1 execute amc --remote --file=schema.sql
 npx wrangler secret put AUTH_SECRET          # JWT/PBKDF2 signing secret (required)

@@ -11,7 +11,7 @@
   //   npx wrangler d1 create amc
   //   npx wrangler r2 bucket create amc-posters
   //   npx wrangler d1 execute amc --remote --file=schema.sql
-  // then paste the printed database_id below.
+  // then replace the database_id below with the printed one.
   //
   // Secrets (not in this file):
   //   npx wrangler secret put AUTH_SECRET       (required — JWT/PBKDF2 key)

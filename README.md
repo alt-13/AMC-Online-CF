@@ -104,7 +104,8 @@ and deploys:
 ```
 
 `setup.sh` logs in (or uses `CLOUDFLARE_API_TOKEN`), creates the D1 database + R2
-bucket, writes the `database_id` into `wrangler.jsonc`, asks for an optional
+bucket if your account lacks them, points the `database_id` in `wrangler.jsonc` at
+your database (replacing the committed one if it isn't yours), asks for an optional
 custom domain, applies `schema.sql`, sets `AUTH_SECRET` via stdin, builds the
 frontend, and deploys. It's re-runnable.
 
@@ -121,7 +122,7 @@ Manual equivalent:
 
 ```sh
 npm install
-npx wrangler d1 create amc                    # paste database_id into wrangler.jsonc
+npx wrangler d1 create amc                    # put its id in wrangler.jsonc (replace the committed one)
 npx wrangler r2 bucket create amc-posters
 npx wrangler d1 execute amc --remote --file=schema.sql
 npx wrangler secret put AUTH_SECRET           # required (JWT/PBKDF2 signing secret)
@@ -254,7 +255,7 @@ provision infrastructure, so before the first push-deploy:
 
 - The **D1 database** (`amc`) and **R2 bucket** (`amc-posters`) must already exist
   and `wrangler.jsonc` must hold the real `database_id` (both done by `./setup.sh`
-  or the manual steps above; `database_id` is committed).
+  or the manual steps above; `database_id` is committed, so commit yours in your fork).
 - **`AUTH_SECRET` must be set as a Worker secret** in the dashboard
   (**Settings → Variables and Secrets → add secret**, name `AUTH_SECRET`). Secrets
   are never in git and `wrangler deploy` does not create them, so a build that
