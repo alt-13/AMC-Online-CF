@@ -7,6 +7,7 @@
 // schema defaults. No series-remapping shim needed.
 
 import type { MovieRow } from "../amc/mapping";
+import { normalizeMoviePatch } from "./db";
 
 // Delphi's TDateTime epoch is 1899-12-30. `date`/`date_watched` are stored as
 // whole-day counts from it (same as backend/app/api/movies.py _today_delphi).
@@ -32,7 +33,7 @@ const CREATABLE: Array<keyof MovieRow> = [
 /**
  * Assemble a complete MovieRow for INSERT. `id`/`catalog_id`/`number` come from
  * the server; scalar columns start at the schema defaults and are overlaid with
- * whatever the patch provides. `date` defaults to today when the patch omits it.
+ * whatever usable values the patch provides. `date` defaults to today.
  */
 export function newMovieRow(
   id: string,
@@ -45,7 +46,7 @@ export function newMovieRow(
     id,
     catalog_id: catalogId,
     number: num,
-    date: 0,
+    date: todayDelphi(nowMs),
     date_watched: 0,
     user_rating: -1,
     rating: -1,
@@ -87,11 +88,11 @@ export function newMovieRow(
     updated_at: nowMs,
   };
 
+  const clean = normalizeMoviePatch(patch);
   for (const col of CREATABLE) {
-    if (col in patch && patch[col] !== undefined) {
-      (row as unknown as Record<string, unknown>)[col] = patch[col];
+    if (clean[col] !== undefined) {
+      (row as unknown as Record<string, unknown>)[col] = clean[col];
     }
   }
-  if (!("date" in patch) || patch.date === undefined) row.date = todayDelphi(nowMs);
   return row;
 }

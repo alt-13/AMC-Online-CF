@@ -11,6 +11,8 @@ import { parse, compileScript } from "vue/compiler-sfc";
 import * as Vue from "vue";
 import { renderToString } from "vue/server-renderer";
 import Button from "primevue/button";
+import PrimeVue from "primevue/config";
+import InputText from "primevue/inputtext";
 import * as fields from "./fields";
 import * as syncstatus from "./syncstatus";
 
@@ -89,6 +91,67 @@ describe("MovieDetail", () => {
     await settle();
     return { cf, props, ...m };
   }
+
+  // "<" is Backspace. Each key edits what the box shows after the last redraw.
+  it.each([
+    ["length", "", "95.30", 95, "95"],
+    ["length", "", "1.5<", 1, "1"],
+    ["length", "5", "<", -1, ""],
+    ["length", "", "99999999999", 2147483647, "2147483647"],
+    ["length", "", "-99999999999", -2147483648, "-2147483648"],
+    ["number", "7", ".25", 7, "7"],
+    ["number", "7", "<", 0, "0"],
+    ["number", "", "99999999999", 2147483647, "2147483647"],
+    ["rating", "", "7.045", 70, "7"],
+    ["rating", "", "0.5", 5, "0.5"],
+    ["rating", "", "0", -1, ""],
+    ["rating", "10", "0", 100, "10"],
+  ])("%s %j + keys %j: stores %d, shows %j only once committed", async (key, start, keys, stored, shown) => {
+    const { s, cf } = await setup({
+      getMovie: async (id: string) =>
+        film(id, { length: Number(start || -1), number: Number(start), rating: start ? Number(start) * 10 : -1 }),
+    });
+    const set = key === "rating" ? s.setRating : key === "number" ? (_: string, v: string) => s.setNumber(v) : s.setInt;
+    const value = () => (key === "rating" ? s.ratingDec(key) : key === "number" ? s.form.number : s.numOrBlank(key));
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let box: any;
+    renderer.createApp({
+      render: () => h(InputText, {
+        ref: (r) => { box = r; },
+        modelValue: s.boxText(key, value()),
+        "onUpdate:modelValue": (v?: string) => set(key, v ?? ""),
+      }),
+    }).use(PrimeVue, { unstyled: true }).mount({});
+    const shows = () => box.d_value ?? ""; // InputText holds undefined for a blank start
+    if (key === "number" && !start) box.writeValue(""); // select all, delete
+    await settle();
+    for (const c of keys) {
+      const text = c === "<" ? shows().slice(0, -1) : shows() + c;
+      // A number input reports "" for text that is not a number yet.
+      if (text !== "-") box.writeValue(text);
+      else box.d_value = text;
+      await settle();
+      expect(shows()).toBe(text);
+    }
+    expect(s.form[key]).toBe(stored);
+    await s.save();
+    expect((cf.updateMovie.mock.calls[0] as unknown[])[1]).toMatchObject({ [key]: stored });
+    expect(s.dirty).toBe(false);
+    s.typing = null; // the template's @change / @focusout
+    await settle();
+    expect(shows()).toBe(shown);
+    expect(s.form[key]).toBe(stored);
+    expect(s.dirty).toBe(false);
+  });
+
+  it("drops half-typed text when another film opens", async () => {
+    const { s, props } = await setup();
+    s.setInt("length", "95.3");
+    expect(s.boxText("year", 1999)).toBe("1999"); // only the box being typed in
+    props.movieId = "B";
+    await settle();
+    expect(s.boxText("length", s.form.length ?? "")).toBe("");
+  });
 
   it("keeps a slow poster fetch off the film opened meanwhile", async () => {
     const d = deferred<unknown>();

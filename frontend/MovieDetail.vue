@@ -174,7 +174,8 @@
       </div>
 
       <!-- ── Body ── -->
-      <div class="flex-1 overflow-y-auto overflow-x-clip px-3 pt-2 pb-4 flex flex-col gap-1.5 max-md:px-2">
+      <div class="flex-1 overflow-y-auto overflow-x-clip px-3 pt-2 pb-4 flex flex-col gap-1.5 max-md:px-2"
+        @change="typing = null" @focusout="typing = null">
         <div class="flex gap-3 items-stretch min-w-0 mb-2 max-md:flex-col">
           <!-- Left column -->
           <div class="flex-1 min-w-0 flex flex-col gap-[0.18rem] max-md:flex-none">
@@ -267,26 +268,26 @@
             <div class="grid grid-cols-[100px_1fr] items-center gap-1.5 min-h-[26px] max-md:grid-cols-1 max-md:gap-0.5 max-md:min-h-0" v-show="showField('year')">
               <label class="text-[0.78rem] text-muted text-right pr-1 whitespace-nowrap max-md:text-left max-md:pr-0 max-md:whitespace-normal">Year</label>
               <InputText type="number" class="w-full" size="small"
-                :modelValue="String(numOrBlank('year'))"
+                :modelValue="boxText('year', numOrBlank('year'))"
                 @update:modelValue="(v: string | undefined) => setInt('year', v ?? '')" />
             </div>
             <div class="grid grid-cols-[100px_1fr] items-center gap-1.5 min-h-[26px] max-md:grid-cols-1 max-md:gap-0.5 max-md:min-h-0" v-show="showField('length')">
               <label class="text-[0.78rem] text-muted text-right pr-1 whitespace-nowrap max-md:text-left max-md:pr-0 max-md:whitespace-normal">Length (min)</label>
               <InputText type="number" class="w-full" size="small"
-                :modelValue="String(numOrBlank('length'))"
+                :modelValue="boxText('length', numOrBlank('length'))"
                 @update:modelValue="(v: string | undefined) => setInt('length', v ?? '')" />
             </div>
             <div class="grid grid-cols-[100px_1fr] items-center gap-1.5 min-h-[26px] max-md:grid-cols-1 max-md:gap-0.5 max-md:min-h-0" v-show="showField('rating')">
               <label class="text-[0.78rem] text-muted text-right pr-1 whitespace-nowrap max-md:text-left max-md:pr-0 max-md:whitespace-normal"
                 v-tooltip.top="`Filled from ${RATING_NAME[props.settings.rating_source]} on fetch — change in Settings`">Rating</label>
               <InputText type="number" step="0.1" min="0" max="10" class="w-full" size="small"
-                :modelValue="String(ratingDec('rating'))"
+                :modelValue="boxText('rating', ratingDec('rating'))"
                 @update:modelValue="(v: string | undefined) => setRating('rating', v ?? '')" />
             </div>
             <div class="grid grid-cols-[100px_1fr] items-center gap-1.5 min-h-[26px] max-md:grid-cols-1 max-md:gap-0.5 max-md:min-h-0" v-show="showField('user_rating')">
               <label class="text-[0.78rem] text-muted text-right pr-1 whitespace-nowrap max-md:text-left max-md:pr-0 max-md:whitespace-normal">My Rating</label>
               <InputText type="number" step="0.1" min="0" max="10" class="w-full" size="small"
-                :modelValue="String(ratingDec('user_rating'))"
+                :modelValue="boxText('user_rating', ratingDec('user_rating'))"
                 @update:modelValue="(v: string | undefined) => setRating('user_rating', v ?? '')" />
             </div>
             <div class="grid grid-cols-[100px_1fr] items-center gap-1.5 min-h-[26px] max-md:grid-cols-1 max-md:gap-0.5 max-md:min-h-0" v-show="showField('certification')">
@@ -340,7 +341,7 @@
             <div class="grid grid-cols-[100px_1fr] items-center gap-1.5 min-h-[26px] max-md:grid-cols-1 max-md:gap-0.5 max-md:min-h-0" v-show="showField('series_number')">
               <label class="text-[0.78rem] text-muted text-right pr-1 whitespace-nowrap max-md:text-left max-md:pr-0 max-md:whitespace-normal" v-tooltip.top="'On-disk catalog number. Duplicates are allowed — many catalogs use it to group a series. How it maps to the films/series count is yours to set in Settings → Series count.'">Number (#)</label>
               <InputText type="number" min="0" :max="MAX_MOVIE_NUMBER" class="w-full" size="small"
-                :modelValue="String(form.number)"
+                :modelValue="boxText('number', form.number)"
                 @update:modelValue="(v: string | undefined) => setNumber(v ?? '')" />
             </div>
 
@@ -392,7 +393,7 @@
               <div class="grid grid-cols-[75px_1fr] items-center gap-1.5 min-h-[26px] max-md:grid-cols-1 max-md:gap-0.5 max-md:min-h-0" v-show="showField('disks')">
                 <label class="text-[0.78rem] text-muted text-right pr-1 whitespace-nowrap max-md:text-left max-md:pr-0 max-md:whitespace-normal">Disks</label>
                 <InputText type="number" class="w-full" size="small"
-                  :modelValue="String(numOrBlank('disks'))"
+                  :modelValue="boxText('disks', numOrBlank('disks'))"
                   @update:modelValue="(v: string | undefined) => setInt('disks', v ?? '')" />
               </div>
               <div class="grid grid-cols-[75px_1fr] items-center gap-1.5 min-h-[26px] max-md:grid-cols-1 max-md:gap-0.5 max-md:min-h-0" v-show="showField('size')">
@@ -412,7 +413,7 @@
               <div class="grid grid-cols-[75px_1fr] items-center gap-1.5 min-h-[26px] max-md:grid-cols-1 max-md:gap-0.5 max-md:min-h-0" v-show="showField('video_bitrate')">
                 <label class="text-[0.78rem] text-muted text-right pr-1 whitespace-nowrap max-md:text-left max-md:pr-0 max-md:whitespace-normal">Video kbps</label>
                 <InputText type="number" class="w-full" size="small"
-                  :modelValue="String(numOrBlank('video_bitrate'))"
+                  :modelValue="boxText('video_bitrate', numOrBlank('video_bitrate'))"
                   @update:modelValue="(v: string | undefined) => setInt('video_bitrate', v ?? '')" />
               </div>
               <div class="grid grid-cols-[75px_1fr] items-center gap-1.5 min-h-[26px] max-md:grid-cols-1 max-md:gap-0.5 max-md:min-h-0" v-show="showField('resolution')">
@@ -432,7 +433,7 @@
               <div class="grid grid-cols-[75px_1fr] items-center gap-1.5 min-h-[26px] max-md:grid-cols-1 max-md:gap-0.5 max-md:min-h-0" v-show="showField('audio_bitrate')">
                 <label class="text-[0.78rem] text-muted text-right pr-1 whitespace-nowrap max-md:text-left max-md:pr-0 max-md:whitespace-normal">Audio kbps</label>
                 <InputText type="number" class="w-full" size="small"
-                  :modelValue="String(numOrBlank('audio_bitrate'))"
+                  :modelValue="boxText('audio_bitrate', numOrBlank('audio_bitrate'))"
                   @update:modelValue="(v: string | undefined) => setInt('audio_bitrate', v ?? '')" />
               </div>
               <div class="grid grid-cols-[75px_1fr] items-center gap-1.5 min-h-[26px] max-md:grid-cols-1 max-md:gap-0.5 max-md:min-h-0" v-show="showField('languages')">
@@ -576,7 +577,7 @@ import { regionFor } from "./regions";
 import OmdbDialog from "./OmdbDialog.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import {
-  isVisible, parseCustom, delphiToDate, dateToDelphi, SENTINEL, MAX_MOVIE_NUMBER,
+  isVisible, parseCustom, delphiToDate, dateToDelphi, SENTINEL, MAX_MOVIE_NUMBER, toInt32,
   COLOR_TAG_COLORS, COLOR_TAG_NAMES, type AppSettings, findDuplicateOnEdit, fieldLabel, isWatched,
   customBool, customBoolValue,
 } from "./fields";
@@ -612,6 +613,10 @@ const emit = defineEmits<{
 }>();
 
 const loading = ref(true);
+// A number box keeps the text being typed until it is committed (`change`, or
+// `focusout` when an edit was undone): showing the stored value sooner would turn
+// "95.30" into 950.
+const typing = ref<{ k: string; text: string } | null>(null);
 const hydrating = ref(false); // suppresses the dirty watcher while load() populates the form
 const saving = ref(false);
 const dirty = ref(false);
@@ -718,6 +723,7 @@ async function load() {
   posterMsg.value = "";
   error.value = "";
   dirty.value = false;
+  typing.value = null;
   // Clear stale keys now, not on success: a failed load must not leave the
   // previous film in the form (the reactive object is reused across reloads).
   for (const k of Object.keys(form)) delete (form as Record<string, unknown>)[k];
@@ -828,18 +834,19 @@ function colorNameOf(tag: number): string {
 // --- numeric/date binding helpers ------------------------------------------
 const num = (k: string) => Number((form as Record<string, unknown>)[k] ?? 0);
 const numOrBlank = (k: string) => (num(k) === SENTINEL ? "" : num(k));
-function setInt(k: string, v: string) {
-  (form as Record<string, unknown>)[k] = v === "" ? SENTINEL : parseInt(v, 10) || 0;
+// The setters store what the Worker would (it clamps too).
+const boxText = (k: string, stored: unknown) =>
+  typing.value?.k === k ? typing.value.text : String(stored);
+function setTyped(k: string, text: string, stored: number) {
+  typing.value = { k, text };
+  (form as Record<string, unknown>)[k] = stored;
 }
-// `number` is not a SENTINEL field — blank means 0, not "unset". Guard both ends:
-// a non-numeric paste must not leave NaN sitting in the form (it would render as
-// "NaN" until reload), and the value has to stay inside what the .amc's int32
-// field can round-trip — the Worker clamps too, this just keeps the input honest.
+function setInt(k: string, v: string) {
+  setTyped(k, v, toInt32(v) ?? SENTINEL);
+}
+// `number` is not a SENTINEL field — blank means 0, not "unset".
 function setNumber(v: string) {
-  const n = Number(v);
-  form.number = v === "" || !Number.isFinite(n)
-    ? 0
-    : Math.min(Math.max(0, Math.trunc(n)), MAX_MOVIE_NUMBER);
+  setTyped("number", v, toInt32(v, 0) ?? 0);
 }
 // <DatePicker> binds a Date; the row stores a Delphi day number.
 const dateAdded = computed<Date | null>({
@@ -872,7 +879,7 @@ const ratingDec = (k: string) => {
 };
 function setRating(k: string, v: string) {
   const f = parseFloat(v);
-  (form as Record<string, unknown>)[k] = v !== "" && f > 0 ? Math.round(f * 10) : SENTINEL;
+  setTyped(k, v, f > 0 ? Math.min(Math.round(f * 10), 100) : SENTINEL);
 }
 
 // --- save / delete ----------------------------------------------------------

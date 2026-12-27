@@ -107,11 +107,22 @@ export interface AMCCatalog {
 
 /** The widest value an int32 field (`w.i32` in parser.ts) can round-trip. The
  *  writer does `setInt32(v | 0)`, which WRAPS silently rather than throwing, so
- *  anything wider would come back out of the .amc as a negative. Anything that
- *  lets a user type into an int32-backed column (today: `movies.number`) has to
- *  clamp against this before it reaches storage — see rule 1, round-trip
- *  fidelity. */
+ *  anything wider would come back out of the .amc as another number. Anything
+ *  that lets a user type into an int32-backed column has to go through `toInt32`
+ *  before it reaches storage — see rule 1, round-trip fidelity. */
 export const MAX_INT32 = 2_147_483_647;
+
+/** Coerce a client-sent value to a whole number an int32 field can hold
+ *  (fractions are cut, not rounded), or null when it is unusable. Negatives are
+ *  legitimate in most columns (-1 = unset), hence the default `min`. */
+export function toInt32(v: unknown, min = -MAX_INT32 - 1): number | null {
+  const n =
+    typeof v === "number" ? v
+    : typeof v === "string" && v.trim() !== "" ? Number(v)
+    : NaN;
+  if (!Number.isFinite(n)) return null;
+  return Math.min(Math.max(min, Math.trunc(n)), MAX_INT32);
+}
 
 export const HEADER_LEN = 65;
 

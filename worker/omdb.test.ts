@@ -115,6 +115,17 @@ describe("newMovieRow", () => {
     const row = newMovieRow("id", "cat", 1, { date: 1000 }, epochMs);
     expect(row.date).toBe(1000);
   });
+
+  it("fits whole numbers to int32 and keeps the default for an unusable one", () => {
+    const row = newMovieRow("id", "cat", 1, {
+      disks: 99999999999, length: -99999999999, year: 1999.9, rating: -1,
+      date: null, video_bitrate: "abc", color_tag: null,
+    } as never, epochMs);
+    expect(row).toMatchObject({
+      disks: 2147483647, length: -2147483648, year: 1999, rating: -1,
+      date: todayDelphi(epochMs), video_bitrate: -1, color_tag: 0,
+    });
+  });
 });
 
 describe("todayDelphi", () => {

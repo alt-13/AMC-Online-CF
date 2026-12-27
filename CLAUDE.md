@@ -267,11 +267,15 @@ catalogs are full of duplicates and 0s, so `schema.sql` deliberately carries **n
 `nextMovieNumber()` (MAX+1) only picks a number on CREATE — it is a convenience,
 not a guarantee, and an edit may change it afterwards. Two things follow:
 
-- **Clamp it** (create caps MAX+1 as well). The exporter writes it with `w.i32` → `setInt32(v | 0)`, which
-  **wraps silently**, so a value wider than `MAX_INT32` (`amc/types.ts`) would
-  come back out of the `.amc` as a negative — a rule 1 violation reached through
-  the edit form. `normalizeMovieNumber()` in `worker/db.ts` clamps at the storage
-  boundary; the form clamps too, but the Worker is the one that must hold.
+- **Clamp it, and every other whole-number column** (create caps MAX+1 as well).
+  The exporter writes them with `w.i32` → `setInt32(v | 0)`, which **wraps
+  silently**, so a value wider than int32 would come back out of the `.amc` as
+  another number — a rule 1 violation reached through the edit form.
+  `normalizeMoviePatch()` in `worker/db.ts` runs `toInt32` (`amc/types.ts`) over
+  them on update and create: fractions are cut, an unusable value is ignored,
+  negatives are kept (`-1` = unset) except in `number` (floor 0). A new integer
+  column goes in its `INT_COLS`. The form clamps too (typed ratings to 10.0), but
+  the Worker is the one that must hold.
 - **Never infer "series" from it.** There is no series flag in the format, and
   what makes an entry a series is a per-catalog convention (`number = 1` for all
   of them, one number shared by a series' episodes, a certification string, a

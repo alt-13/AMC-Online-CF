@@ -10,7 +10,7 @@ import type {
   MovieRow,
   ImportResult,
 } from "../amc/mapping";
-import { MAX_INT32 } from "../amc/types";
+import { MAX_INT32, toInt32 } from "../amc/types";
 
 export type ExtraRow = ImportResult["extras"][number];
 
@@ -713,16 +713,27 @@ export async function getAllExtras(
  *  can never hold a number the exporter cannot write (rule 1). */
 export const MAX_MOVIE_NUMBER = MAX_INT32;
 
-/** Coerce a client-sent `movies.number` to something storable, or null when the
- *  value is unusable and the column should be left alone. The column is
- *  `INTEGER NOT NULL`, so binding a null/NaN would fail the whole save. */
-export function normalizeMovieNumber(v: unknown): number | null {
-  const n =
-    typeof v === "number" ? v
-    : typeof v === "string" && v.trim() !== "" ? Number(v)
-    : NaN;
-  if (!Number.isFinite(n)) return null;
-  return Math.min(Math.max(0, Math.trunc(n)), MAX_MOVIE_NUMBER);
+/** `movies.number` has a floor of 0, unlike the other whole-number columns. */
+export const normalizeMovieNumber = (v: unknown): number | null => toInt32(v, 0);
+
+/** The other movie columns `writeMovie` (amc/parser.ts) writes as whole numbers. */
+const INT_COLS = [
+  "date", "date_watched", "user_rating", "rating", "year", "length",
+  "video_bitrate", "audio_bitrate", "disks", "color_tag", "checked",
+] as const;
+
+/** A copy of a client's patch whose whole numbers are all storable. An unusable
+ *  one is dropped, so the column is left alone: they are `INTEGER NOT NULL`, and
+ *  binding a null/NaN would fail the whole save. */
+export function normalizeMoviePatch(patch: Partial<MovieRow>): Partial<MovieRow> {
+  const clean = { ...patch };
+  for (const c of ["number", ...INT_COLS] as const) {
+    if (!(c in clean)) continue;
+    const n = c === "number" ? normalizeMovieNumber(clean[c]) : toInt32(clean[c]);
+    if (n === null) delete clean[c];
+    else clean[c] = n;
+  }
+  return clean;
 }
 
 /** Update a whitelisted set of scalar movie columns.
@@ -742,15 +753,10 @@ export function updateMovie(
   patch: Partial<MovieRow>,
 ): D1PreparedStatement {
   const editable = MOVIE_COLS.filter((c) => c !== "id" && c !== "catalog_id");
-  const clean = { ...patch } as Record<string, unknown>;
+  const clean = normalizeMoviePatch(patch) as Record<string, unknown>;
   // Stamp the row mtime on every update so the conflict dialog can count how
   // many movies were touched since the last sync.
   clean.updated_at = Date.now();
-  if ("number" in clean) {
-    const n = normalizeMovieNumber(clean.number);
-    if (n === null) delete clean.number;
-    else clean.number = n;
-  }
   const cols = editable.filter((c) => c in clean);
   const set = cols.map((c) => `${c} = ?`).join(", ");
   return env.DB.prepare(`UPDATE movies SET ${set} WHERE id = ?`)

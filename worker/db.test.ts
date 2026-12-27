@@ -60,6 +60,24 @@ describe("updateMovie", () => {
     expect(calls[1].sql).toBe("UPDATE movies SET year = ?, updated_at = ? WHERE id = ?");
   });
 
+  it("fits every whole-number column to int32, keeping negatives", async () => {
+    const cols = [
+      "date", "date_watched", "user_rating", "rating", "year", "length",
+      "video_bitrate", "audio_bitrate", "disks", "color_tag", "checked",
+    ];
+    const { env, calls } = fakeEnv();
+    for (const [sent, stored] of [
+      [99999999999, 2147483647], [-99999999999, -2147483648], [-1, -1], [-7, -7], [2.7, 2], ["3", 3],
+    ]) {
+      updateMovie(env, "m1", Object.fromEntries(cols.map((c) => [c, sent])));
+      expect(calls.at(-1)!.binds).toEqual([...cols.map(() => stored), expect.any(Number), "m1"]);
+    }
+    for (const junk of [null, NaN, "abc", ""]) {
+      updateMovie(env, "m1", Object.fromEntries(cols.map((c) => [c, junk])));
+      expect(calls.at(-1)!.sql).toBe("UPDATE movies SET updated_at = ? WHERE id = ?");
+    }
+  });
+
   it("still stamps updated_at when the patch has nothing else editable", async () => {
     // A PUT reaching updateMovie IS the touch — the row mtime must move even
     // when every other field in the patch is server-owned identity (id/

@@ -514,6 +514,16 @@ it("caps a new film's number at what the file can hold", async () => {
   expect((await api(`/api/catalog/${id}/movies`, "POST", {})).number).toBe(MAX_INT32);
 });
 
+it("exports an oversized whole number as the largest one the file can hold", async () => {
+  const id = await importBytes(amc(library([film(1, "A")])));
+  const big = { disks: 99999999999, year: -99999999999, video_bitrate: -7, length: null };
+  await api(`/api/movies/${(await movies(id))[0].id}`, "PUT", big);
+  await api(`/api/catalog/${id}/movies`, "POST", big);
+  const fits = { disks: MAX_INT32, year: -MAX_INT32 - 1, videoBitrate: -7 };
+  expect(parseCatalog(await exported(id)).movies)
+    .toMatchObject([{ ...fits, length: 1 }, { ...fits, length: -1 }]);
+});
+
 it.each(["a.b.!", "a.b.c", "!.!.!", "", "a.b"])("answers 401, not 500, to the token %j", async (bad) => {
   token = bad;
   expect((await send("/api/catalogs")).status).toBe(401);
