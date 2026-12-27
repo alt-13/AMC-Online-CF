@@ -3,7 +3,8 @@
 // These run the REAL setup() of MovieDetail / MovieListView / ConflictDialog / …:
 // the SFC script is compiled here, its ./api and ./cloud imports are replaced by
 // mocks, and it is mounted with a no-op renderer (no DOM library is installed),
-// so templates are not covered, except ConflictDialog's, rendered to a string.
+// so templates are not covered, except ConflictDialog's, rendered to a string,
+// and MovieListView's poster cell.
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { readFileSync } from "node:fs";
 import { transformWithOxc } from "vite";
@@ -544,6 +545,136 @@ describe("listMovies while films change between its pages", () => {
     const fetch = serve(films, () => { films.shift(); });
     expect((await load()).length).toBeGreaterThan(1000);
     expect(fetch.mock.calls.length).toBeLessThan(10);
+  });
+});
+
+describe("MovieListView thumbnails", () => {
+  // Compiles the real template: the bug sat between the poster cell's vnode
+  // hooks and the cache. DataTable is a stub that mounts the rows in `visible`.
+  // The stubs need a root element: the renderer cannot remove a fragment.
+  async function setup(rows: ReturnType<typeof film>[]) {
+    const fetches: { key: string; ok: (url: string) => void; fail: (e: Error) => void }[] = [];
+    const cf = {
+      catalogInfo: async () => ({ ...catalog, custom_field_defs: [] }),
+      listMovies: vi.fn(async (): Promise<unknown> => rows),
+      posterObjectUrl: vi.fn((key: string) => {
+        const d = deferred<string>();
+        fetches.push({ key, ok: d.resolve, fail: d.reject });
+        return d.promise;
+      }),
+    };
+    const visible = reactive(new Set(rows.map((r) => r.id)));
+    const shown: Record<string, string | undefined> = {};
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let detail: any;
+    let rev = 1;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const srcOf = (v: any): string | undefined => v?.type === "img" ? v.props.src
+      : Array.isArray(v?.children) ? v.children.map(srcOf).find(Boolean) : undefined;
+    const Row = {
+      props: ["data", "columns"],
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      render(this: any) {
+        const cells = this.columns.flatMap((c: Vue.VNode) => (c.children as Vue.Slots).body?.({ data: this.data }) ?? []); // ?. — template comments
+        shown[this.data.id] = cells.map(srcOf).find(Boolean);
+        return h("tr", cells);
+      },
+    };
+    const DataTable = {
+      inheritAttrs: false,
+      props: ["value"],
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      render(this: any) {
+        return h("table", this.value.filter((m: { id: string }) => visible.has(m.id))
+          .map((m: { id: string }) => h(Row, { key: m.id, data: m, columns: this.$slots.default() })));
+      },
+    };
+    const stub = { default: () => null };
+    const comp = await loadSfc("./MovieListView.vue", {
+      vue: Vue, "./fields": fields, "./syncstatus": syncstatus,
+      "./api": { cf, settings: { get: async () => structuredClone(fields.DEFAULT_SETTINGS) } },
+      "./nav": { goBack() {}, pushView() {}, dropView() {} }, "./cloud": { transfers: {} },
+      "primevue/datatable": { default: DataTable }, "primevue/column": stub,
+      "primevue/button": stub, "primevue/inputtext": stub,
+      "./MovieDetail.vue": { default: { inheritAttrs: false, render(this: Vue.ComponentPublicInstance) { detail = this.$attrs; return null; } } },
+    }, true);
+    const app = renderer.createApp(comp, { catalog, initialMovieId: rows[0].id, onChanged() {} });
+    app.directive("tooltip", {});
+    app.mount({});
+    await settle();
+    const change = {
+      "in place": async (id: string, poster_key: string | null) => { detail.onLive({ id, poster_key }); await settle(); },
+      "by a save": async (id: string, poster_key: string | null) => {
+        rows = rows.map((r) => (r.id === id ? { ...r, poster_key } as typeof r : { ...r }));
+        await detail["on-changed"]({ ...rows.find((r) => r.id === id), content_rev: ++rev });
+        await settle();
+      },
+    };
+    return { fetches, keys: () => fetches.map((f) => f.key), visible, shown, change, unmount: () => app.unmount() };
+  }
+
+  it.each(["in place", "by a save"] as const)("follow a poster_key changed %s", async (how) => {
+    const { fetches, keys, shown, change } = await setup([film("A", { poster_key: "old" }), film("B")]);
+    await change[how]("A", "new");
+    expect(keys()).toEqual(["old", "new"]);
+    fetches[1].ok("blob:new");
+    await settle();
+    fetches[0].ok("blob:old"); // the late response
+    await settle();
+    expect(shown.A).toBe("blob:new");
+    await change[how]("A", null);
+    expect(shown.A).toBeUndefined();
+    await change[how]("B", "first");
+    fetches[2].ok("blob:first");
+    await settle();
+    expect(shown.B).toBe("blob:first");
+  });
+
+  it("share one fetch between films with the same key, also when one leaves", async () => {
+    const { fetches, keys, visible, shown, change } = await setup(["A", "B"].map((id) => film(id, { poster_key: "k" })));
+    visible.delete("A");
+    await settle();
+    fetches[0].ok("blob:k");
+    await settle();
+    expect(shown.B).toBe("blob:k");
+    await change["in place"]("A", "other"); // off screen: nothing to load
+    expect(shown.B).toBe("blob:k");
+    expect(keys()).toEqual(["k"]);
+  });
+
+  it("keep the cap, skip rows scrolled away, and use the key current when a slot frees", async () => {
+    const { fetches, keys, visible, change } = await setup([..."ABCDEFG"].map((id) => film(id, { poster_key: `k${id}` })));
+    expect(keys()).toEqual(["kA", "kB", "kC", "kD"]);
+    visible.delete("E");
+    await change["in place"]("F", "kF2");
+    fetches[0].ok("blob:A");
+    await settle();
+    expect(keys().slice(4)).toEqual(["kF2"]);
+  });
+
+  it("retry a failed fetch when the row scrolls back, not on every update", async () => {
+    const { fetches, keys, visible, change } = await setup([film("A", { poster_key: "k" })]);
+    fetches[0].fail(new Error("offline"));
+    await settle();
+    await change["by a save"]("A", "k");
+    expect(keys()).toEqual(["k"]);
+    visible.delete("A");
+    await settle();
+    visible.add("A");
+    await settle();
+    expect(keys()).toEqual(["k", "k"]);
+  });
+
+  it("revoke every object URL on unmount, also one that arrives later", async () => {
+    const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const { fetches, unmount } = await setup([film("A", { poster_key: "a" }), film("B", { poster_key: "b" })]);
+    fetches[0].ok("blob:a");
+    await settle();
+    unmount();
+    fetches[1].ok("blob:b");
+    await settle();
+    expect(revoke.mock.calls.flat()).toEqual(["blob:a", "blob:b"]);
+    revoke.mockRestore();
   });
 });
 

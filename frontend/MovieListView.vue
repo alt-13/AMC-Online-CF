@@ -173,9 +173,10 @@
               <span
                 class="block w-7 h-10 overflow-hidden rounded-sm bg-elevated"
                 @vue:mounted="loadThumb(data)"
+                @vue:updated="loadThumb(data)"
                 @vue:unmounted="dropThumb(data)"
               >
-                <img v-if="thumbs[data.id]" :src="thumbs[data.id]" class="w-full h-full object-cover" alt="" />
+                <img v-if="thumbs[data.poster_key]" :src="thumbs[data.poster_key]" class="w-full h-full object-cover" alt="" />
                 <span v-else class="w-full h-full flex items-center justify-center text-border-hi text-xs"><i class="pi pi-image" /></span>
               </span>
             </template>
@@ -488,7 +489,7 @@ function finishConfirm() {
   p?.();
 }
 
-const thumbs = reactive<Record<string, string>>({});
+const thumbs = reactive<Record<string, string>>({}); // poster_key → object URL
 const objectUrls: string[] = [];
 
 const dt = ref<{ $el?: HTMLElement } | null>(null);
@@ -636,18 +637,25 @@ function onRowClick(e: { data: MovieRow }) {
 // getMovie/poster request queues behind all of it. Dropping stale ids at drain
 // time is what keeps on-screen posters winning the slots. The cap is kept below
 // the ~6-per-host browser limit so the detail pane always has a free connection.
+//
+// Images are cached per poster_key, not per film: a key's bytes never change, so
+// a replaced poster is simply another key and a late response cannot show up on
+// the wrong artwork. Films with identical artwork share one entry.
 const MAX_CONCURRENT_THUMBS = 4;
-const requested = new Set<string>(); // loaded or in flight — never fetched twice
-const onScreen = new Set<string>(); // currently mounted by the virtual scroller
-const queued = new Set<string>(); // in `thumbQueue`, waiting for a slot
-let thumbQueue: MovieRow[] = [];
+const requested = new Set<string>(); // poster keys loaded or in flight — never fetched twice
+const onScreen = new Map<string, string | null>(); // mounted film id → its poster key
+const queued = new Set<string>(); // film ids in `thumbQueue`, waiting for a slot
+let thumbQueue: string[] = [];
 let activeThumbs = 0;
 
-function loadThumb(m: MovieRow) {
-  onScreen.add(m.id);
-  if (!m.poster_key || thumbs[m.id] || requested.has(m.id) || queued.has(m.id)) return;
-  queued.add(m.id);
-  thumbQueue.push(m);
+function loadThumb({ id, poster_key: key }: MovieRow) {
+  // Cells also update while scrolling; without this a failed poster would be
+  // fetched again on every one of those.
+  if (onScreen.get(id) === key) return;
+  onScreen.set(id, key);
+  if (!key || requested.has(key) || queued.has(id)) return;
+  queued.add(id);
+  thumbQueue.push(id);
   pumpThumbs();
 }
 
@@ -659,15 +667,19 @@ function dropThumb(m: MovieRow) {
 
 function pumpThumbs() {
   while (activeThumbs < MAX_CONCURRENT_THUMBS && thumbQueue.length) {
-    const m = thumbQueue.shift()!;
-    queued.delete(m.id);
-    if (!onScreen.has(m.id)) continue; // scrolled away before a slot freed
-    if (!m.poster_key || thumbs[m.id] || requested.has(m.id)) continue;
-    requested.add(m.id);
+    const id = thumbQueue.shift()!;
+    queued.delete(id);
+    const key = onScreen.get(id); // the current one; none if it scrolled away
+    if (!key || requested.has(key)) continue;
+    requested.add(key);
     activeThumbs++;
-    cf.posterObjectUrl(m.poster_key)
-      .then((url) => { thumbs[m.id] = url; objectUrls.push(url); })
-      .catch(() => { requested.delete(m.id); }) // let it retry if it scrolls back
+    cf.posterObjectUrl(key)
+      .then((url) => {
+        if (unmounted) return URL.revokeObjectURL(url);
+        thumbs[key] = url;
+        objectUrls.push(url);
+      })
+      .catch(() => { requested.delete(key); }) // let it retry if it scrolls back
       .finally(() => { activeThumbs--; pumpThumbs(); });
   }
 }
