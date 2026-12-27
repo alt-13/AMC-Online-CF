@@ -69,6 +69,9 @@ passes an unfinished re-import (`content_hash = ''`) or a library that was synce
 elsewhere during the build (`last_sync_at` moved): the bytes may be incomplete.
 A download (`exportAmcFile`) likewise refuses an unfinished re-import, and a library
 whose `content_rev` moved while its pages were read.
+Known limit: a push writes replacements for letters the file's codepage lacks
+(CLAUDE.md rule 5) and still counts as synced, so taking the cloud file back later
+loses the originals; both dialogs that do so say it.
 A first push (`pushAdoptingOrigin`) refuses an existing target unless the user
 confirmed the overwrite. Known limit: a remote change during the upload itself is
 still overwritten. If a later sync was recorded meanwhile, the overtaken push's

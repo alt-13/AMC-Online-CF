@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { exportAmcFile, buildAmcFile, type AuthedFetch } from "./export";
 import { parseCatalog } from "../amc/parser";
 import { clampPagingParam } from "../worker/index";
@@ -359,5 +359,57 @@ describe("clampPagingParam", () => {
   it("passes through a valid in-range value unchanged", () => {
     expect(clampPagingParam("250", 500, 1, 500)).toBe(250);
     expect(clampPagingParam("1000", 0, 0, Number.MAX_SAFE_INTEGER)).toBe(1000);
+  });
+});
+
+describe("characters the library's codepage lacks", () => {
+  const run = (encoding: string, confirmInexact?: (t: string[]) => Promise<boolean>) => {
+    const { fetcher, posterCalls } = stub();
+    const bundle = {
+      ...BUNDLE,
+      catalog: { ...BUNDLE.catalog, text_encoding: encoding },
+      movies: [
+        movieRow("m1", 1, "Müller – fits", KEY_A),
+        { ...movieRow("m2", 2, "Ida", null), director: "Paweł" },
+        { ...movieRow("m3", 3, "", null), translated_title: "Custom", custom_values: '{"x":"東"}' },
+        movieRow("m4", 4, "By extra", null),
+        { ...movieRow("m5", 5, "Decomposed", null), actors: "Ame\u0301lie" },
+      ],
+      extras: [{ ...extraRow("e1", "m4", 0, null), description: "Erdős" }],
+    } as unknown as typeof BUNDLE;
+    const send: AuthedFetch = async (path, init) =>
+      path.includes("/export") ? exportResponse(bundle, path) : fetcher(path, init);
+    return { posterCalls, blob: exportAmcFile("cat-1", { tenantId: T, fetcher: send, confirmInexact }) };
+  };
+
+  it("names exactly the affected films, and replaces once confirmed", async () => {
+    const confirm = vi.fn(async (_titles: string[]) => true);
+    const cat = parseCatalog(new Uint8Array(await (await run("windows-1252", confirm).blob).arrayBuffer()));
+    expect(confirm.mock.calls).toEqual([[["Ida", "Custom", "By extra"]]]);
+    expect(cat.movies[1].director).toBe("Pawel");
+    expect(cat.movies[3].extras[0].description).toBe("Erdos");
+  });
+
+  it("makes no file, and fetches no poster, when declined", async () => {
+    const { blob, posterCalls } = run("windows-1252", async () => false);
+    await expect(blob).rejects.toMatchObject({ name: "AbortError" });
+    expect(posterCalls).toEqual([]);
+  });
+
+  it("does not ask for a UTF-8 library, nor when every character fits", async () => {
+    const confirm = vi.fn(async (_titles: string[]) => false);
+    await run("utf-8", confirm).blob;
+    await exportAmcFile("cat-1", {
+      tenantId: T, confirmInexact: confirm,
+      fetcher: async (path, init) => path.includes("/export")
+        ? exportResponse({ ...BUNDLE, catalog: { ...BUNDLE.catalog, text_encoding: "windows-1252" } }, path)
+        : stub().fetcher(path, init),
+    });
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("a push replaces the same way without asking", async () => {
+    const { blob } = run("windows-1252");
+    expect(parseCatalog(new Uint8Array(await (await blob).arrayBuffer())).movies[1].director).toBe("Pawel");
   });
 });

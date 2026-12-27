@@ -208,7 +208,8 @@ export function toReadable(cat: AMCCatalog, enc: TextEncoding): AMCCatalog {
 
 /**
  * Readable catalog -> catalog with the parser's raw-byte (surrogate) strings,
- * ready for serializeCatalog. The exact inverse of toReadable.
+ * ready for serializeCatalog. The exact inverse of toReadable; text added since
+ * that the codepage lacks is replaced (encodeCp).
  */
 export function toRaw(cat: AMCCatalog, enc: TextEncoding): AMCCatalog {
   if (enc === "utf-8") return cat;

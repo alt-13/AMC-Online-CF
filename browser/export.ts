@@ -5,7 +5,7 @@
 // back to the exact binary layout the desktop Ant Movie Catalog expects.
 
 import type { CatalogRow, CustomFieldDefRow, MovieRow, ImportResult } from "../amc/mapping";
-import type { TextEncoding } from "../amc/codepages";
+import { isInexactCp, type TextEncoding } from "../amc/codepages";
 import { runPool } from "./pool";
 import { runJob } from "./amcworker";
 import { isBlobKey } from "../amc/posterkey";
@@ -36,6 +36,10 @@ export interface ExportOptions {
   /** Rows per bundle page. Pages are fetched concurrently; keep it large enough
    *  that a big catalog is a handful of requests, not hundreds. */
   pageSize?: number;
+  /** Asked before the posters are fetched when films hold characters the file's
+   *  codepage lacks, with their titles. False rejects with an AbortError. Without
+   *  it they are replaced unasked. */
+  confirmInexact?: (titles: string[]) => Promise<boolean>;
 }
 
 /** How many poster GETs to keep in flight while prefetching. Higher than
@@ -59,6 +63,19 @@ function headers(o: ExportOptions): HeadersInit {
 /** The caller's authed fetch, or a plain-fetch fallback using `authHeader`. */
 function requester(o: ExportOptions): AuthedFetch {
   return o.fetcher ?? ((path, init = {}) => fetch(path, { ...init, headers: headers(o) }));
+}
+
+/** Titles of the films with text (extras included) that the codepage can't hold.
+ *  Library-level text needs no check: only an import writes it, so it always fits. */
+function inexactFilms({ catalog, movies, extras }: ExportBundle): string[] {
+  const enc = (catalog.text_encoding ?? "utf-8") as TextEncoding;
+  if (enc === "utf-8") return [];
+  const inexact = (row: object) =>
+    Object.values(row).some((v) => typeof v === "string" && isInexactCp(v, enc));
+  const byExtra = new Set(extras.filter(inexact).map((e) => e.movie_id));
+  return movies
+    .filter((m) => byExtra.has(m.id) || inexact(m))
+    .map((m) => m.original_title || m.translated_title || "(untitled)");
 }
 
 /** Rebuild an .amc file for `catalogId`, returning both the Blob and the
@@ -125,6 +142,13 @@ async function buildInternal(
     extras: extraPages.flat(),
   };
 
+  if (opts.confirmInexact) {
+    const titles = inexactFilms(bundle);
+    if (titles.length && !(await opts.confirmInexact(titles))) {
+      throw new DOMException("Export cancelled", "AbortError");
+    }
+  }
+
   // Collect every distinct key first. A key shared across rows (two movies with
   // the same artwork) is fetched once.
   const posterKeys = new Set<string>();
@@ -176,7 +200,7 @@ async function buildInternal(
   // construction and the job throws rather than silently dropping artwork.
   //
   // `text_encoding` re-encodes strings to the catalog's original on-disk
-  // codepage so the .amc is byte-identical to what was imported (no-op for
+  // codepage so unedited text is byte-identical to what was imported (no-op for
   // UTF-8). Rows predating that column read back as undefined -> UTF-8.
   const posters = [...posterCache.entries()];
   const job = await runJob(

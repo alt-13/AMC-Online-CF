@@ -144,8 +144,8 @@ export async function runAmcJob(
     },
   });
   catalog.version = exportVersion(catalog);
-  // Re-encode strings to the catalog's original on-disk codepage so the .amc is
-  // byte-identical to what was imported (no-op for UTF-8 catalogs).
+  // Re-encode strings to the catalog's original on-disk codepage so unedited text
+  // is byte-identical to what was imported (no-op for UTF-8 catalogs).
   const out = serializeCatalog(toRaw(catalog, job.encoding));
   return { payload: { op: "export", result: out }, transfer: [out.buffer as ArrayBuffer] };
 }

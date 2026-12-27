@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { decodeAmcString, encodeAmcString, parseCatalog, serializeCatalog } from "./parser";
 import { detectEncoding, toReadable, toRaw } from "./transcode";
-import { decodeCp, encodeCp } from "./codepages";
+import { decodeCp, encodeCp, isInexactCp, type LegacyEncoding } from "./codepages";
 import { catalogToRows, rowsToCatalog, type ImportSinks, type ImportResult } from "./mapping";
 import type { AMCCatalog, AMCMovie } from "./types";
 
@@ -222,5 +222,53 @@ describe("codepage transcode (fixes legacy umlaut corruption)", () => {
     ]);
     const readable = toReadable(cat, "windows-1252");
     expect(readable.movies[0].picture.picData).toEqual(picData); // untouched
+  });
+});
+
+describe("characters the codepage lacks", () => {
+  const saved = (s: string, cp: LegacyEncoding = "windows-1252") => decodeCp(encodeCp(s, cp), cp);
+
+  it.each(["windows-1252", "windows-1250", "windows-1251"] as const)(
+    "%s: text from the file keeps every byte, also next to a replaced character", (cp) => {
+      const pairs: number[] = [];
+      for (let a = 0; a < 256; a++) for (let b = 0; b < 256; b++) pairs.push(a, b);
+      const raw = Uint8Array.from(pairs);
+      const text = decodeCp(raw, cp);
+      expect(isInexactCp(text, cp)).toBe(false);
+      expect(Buffer.from(encodeCp(text, cp)).equals(Buffer.from(raw))).toBe(true);
+      expect(Buffer.from(encodeCp(`${text}日`, cp)).equals(Buffer.from([...raw, 0x3f]))).toBe(true);
+    });
+
+  it.each<[string, string, LegacyEncoding?]>([
+    ["Paweł Đorđe ışık", "Pawel Dorde isik"],
+    ["Erdős", "Erdos"],
+    ["tiếng Việt", "tiêng Viêt"],
+    ["Tromsø, Æon, Straße", "Tromso, Aeon, Strasse", "windows-1251"],
+    ["Mungiu, Cristian – Țară și", "Mungiu, Cristian – Ţară şi", "windows-1250"],
+    ["Țară și", "Tara si"],
+    ["Viê\u0323t ế ǖ ứ", "Viêt ê ü ú"],
+    ["Š\u0323 ế ǖ", "Š é ü", "windows-1250"],
+    ["И\u0306\u0301", "Й", "windows-1251"],
+    ["´ 20˚ 5 μm ★ ǆ", "' 20° 5 µm * dz", "windows-1251"],
+    ["8½ and ½", "8 1/2 and 1/2", "windows-1250"],
+    ["non\u2011stop \u2212 5\u2032 6\u2033 \u02bbokina\u202f!", "non-stop - 5' 6\" 'okina !"],
+    ["ﬁn Ⅱ ＡＢ", "fin II AB"],
+    ["Москва\u0301", "Москва", "windows-1251"],
+    ["zero\u200bwidth", "zerowidth"],
+  ])("writes the closest equivalent: %s", (text, expected, cp = "windows-1252") => {
+    expect(saved(text, cp)).toBe(expected);
+    expect(isInexactCp(text, cp)).toBe(true);
+  });
+
+  it("writes one ? per symbol that has no equivalent", () => {
+    expect(saved("Мир 東京")).toBe("??? ??");
+    expect(saved("a ≠ b, 한")).toBe("a ? b, ?");
+    expect(saved("a😀b 👍🏽 👨‍👩‍👧 🇩🇪 ❤️‍🔥 x̂ и\u0301")).toBe("a?b ? ? ? ? x ?");
+    expect(saved("™️ ©")).toBe("™ ©"); // has a byte, only the emoji selector goes
+  });
+
+  it("saves a decomposed accent as the page's own letter, which is exact", () => {
+    expect(encodeCp("Ame\u0301lie", "windows-1252")).toEqual(encodeCp("Amélie", "windows-1252"));
+    expect(isInexactCp("Ame\u0301lie", "windows-1252")).toBe(false);
   });
 });

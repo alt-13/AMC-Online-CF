@@ -28,6 +28,9 @@
     @update:visible="(v: boolean) => { if (!v) $emit('cancel'); }"
   >
     <p v-if="message" class="m-0 mb-4 text-sm text-muted leading-relaxed">{{ message }}</p>
+    <ul v-if="items" tabindex="0" class="m-0 p-0 list-none text-sm text-text max-h-48 overflow-y-auto">
+      <li v-for="(item, i) in items" :key="i" class="truncate" :title="item">{{ item }}</li>
+    </ul>
     <InputText
       v-if="input"
       v-model="localValue"
@@ -68,6 +71,7 @@ const props = withDefaults(
   defineProps<{
     title: string;
     message?: string;
+    items?: string[]; // shown below the message, scrolls when long
     confirmLabel?: string;
     discardLabel?: string;
     cancelLabel?: string;

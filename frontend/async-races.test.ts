@@ -862,6 +862,82 @@ describe("ConflictDialog", () => {
     expect(s.busyId).toBe(null);
   });
 
+  it("asks before a download changes characters, and stops quietly when declined", async () => {
+    const listCatalogs = vi.fn(async () => [catalog]);
+    let titles = ["Ida"];
+    const saved = vi.fn();
+    const downloadAmcFile = async (_id: string, _n: string, o: { confirmInexact(t: string[]): Promise<boolean> }) => {
+      if (!(await o.confirmInexact(titles))) throw new DOMException("cancelled", "AbortError");
+      saved();
+    };
+    const comp = await loadSfc("./CatalogsView.vue", {
+      vue: Vue, "./api": { cf: { listCatalogs }, downloadAmcFile, session: () => ({}) },
+      "./syncstatus": syncstatus, "./nav": {},
+      "./cloud": { transfers: {}, cloudSession: {}, cloudSettings: {}, checkRemoteStates: async () => {}, anyTransferActive: () => false },
+    });
+    const { s } = mount(comp, {});
+    await settle();
+
+    const declined = s.downloadLocal(catalog);
+    await settle();
+    expect(s.dialog.message).toContain("1 film contains characters");
+    expect(s.dialog.items).toEqual(["Ida"]);
+    s.settleDialog("cancel");
+    await declined;
+    expect(saved).not.toHaveBeenCalled();
+    expect(s.error).toBe("");
+    expect(s.busyId).toBe(null);
+
+    titles = Array.from({ length: 40 }, (_, i) => `film ${i}`);
+    const accepted = s.downloadLocal(catalog);
+    await settle();
+    expect(s.dialog.message).toContain("40 films contain");
+    expect(s.dialog.items).toEqual(titles);
+    s.settleDialog("confirm");
+    await accepted;
+    expect(saved).toHaveBeenCalledOnce();
+  });
+
+  it("can ask while a library is open: the prompt is outside the list's v-else", () => {
+    const source = readFileSync(new URL("./CatalogsView.vue", import.meta.url), "utf8");
+    const roots = parse(source).descriptor.template!.ast!.children.map((n) => (n as { tag?: string }).tag);
+    expect(roots).toContain("ConfirmDialog");
+  });
+
+  it.each([["utf-8", false], ["windows-1252", true]])("taking the cloud file of a %s library warns of replaced letters: %s", async (text_encoding, warns) => {
+    const row = { ...catalog, text_encoding };
+    const dialog = await loadSfc("./ConflictDialog.vue", {
+      vue: Vue, "./api": { cf: { catalogInfo: async () => fresh } }, "./cloud": {},
+      "primevue/button": { default: Button },
+      "primevue/dialog": { default: (_p: object, { slots }: Vue.SetupContext) => slots.default?.() },
+    }, true);
+    const html = await renderToString(Vue.createSSRApp(dialog, { catalog: row, onResolved() {} }));
+    expect(html.includes("as their replacement")).toBe(warns);
+
+    const list = await loadSfc("./CatalogsView.vue", {
+      vue: Vue, "./api": { cf: { listCatalogs: async () => [row], catalogInfo: async () => fresh } },
+      "./syncstatus": syncstatus, "./nav": {},
+      "./cloud": { transfers: {}, cloudSession: {}, cloudSettings: {}, checkRemoteStates: async () => {}, anyTransferActive: () => false },
+    });
+    const { s } = mount(list, {});
+    await settle();
+    const asking = s.onReimport(row);
+    await settle();
+    expect(s.dialog.message.includes("as their replacement")).toBe(warns);
+    s.settleDialog("cancel");
+    await asking;
+  });
+
+  it("the confirm dialog lists every item", async () => {
+    const comp = await loadSfc("./ConfirmDialog.vue", {
+      vue: Vue, "primevue/button": { default: () => null },
+      "primevue/dialog": { default: (_p: object, { slots }: Vue.SetupContext) => slots.default?.() },
+    }, true);
+    const html = await renderToString(Vue.createSSRApp(comp, { title: "t", items: ["Ida", "Paweł"] }));
+    expect(html.match(/<li/g)).toHaveLength(2);
+    expect(html).toContain("Paweł");
+  });
+
   it("Take remote agrees to the current revision, not the one in the list", async () => {
     const { s, reimport, onResolved } = await setup(async () => fresh);
     expect(s.pending).toBe(6);

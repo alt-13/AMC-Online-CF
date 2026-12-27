@@ -65,7 +65,7 @@ export:   browser: GET bundle(D1) → fetch posters(R2) → rowsToCatalog → se
 ├── amc/
 │   ├── types.ts        ← TS model; field-for-field mirror of the Python dataclasses
 │   ├── parser.ts       ← ByteReader/ByteWriter + parseCatalog/serializeCatalog (byte-exact) + exportVersion (rule 6)
-│   ├── codepages.ts    ← bijective Windows-1252/1250/1251 decode/encode (legacy ANSI codecs)
+│   ├── codepages.ts    ← bijective Windows-1252/1250/1251 decode/encode (legacy ANSI codecs) + closest equivalent for characters a page lacks
 │   ├── transcode.ts    ← detectEncoding + toReadable(import)/toRaw(export): legacy bytes ↔ readable D1-safe Unicode (rule 5)
 │   ├── posterkey.ts    ← sha256Hex/blobKey/isBlobKey: content-addressed poster keys (rule 15)
 │   └── mapping.ts      ← catalogToRows (import) / rowsToCatalog (export); the poster→R2 split
@@ -202,6 +202,11 @@ transcode layer sits at the **browser** storage boundary (never the Worker — i
   full chain is lossless.
 - `catalogs.text_encoding` persists the detected page ('utf-8' | 'windows-125x');
   `import.ts` sets it, `export.ts` re-encodes with it so the .amc stays byte-exact.
+- Text added later that the page lacks: `encodeCp` writes the closest equivalent
+  (ł → l), else one `?`; D1 keeps the original. A character that has a byte keeps
+  it, unless a combining mark was added to it: then the page's closest accented
+  letter is used. A download first names the films affected (`confirmInexact`); a
+  cloud push replaces the same way without asking.
 
 Round-trip fidelity (rule 1) MUST be tested **through the D1 boundary**, not only
 in memory — see the full browser→D1→browser→export test in `amc/transcode.test.ts`

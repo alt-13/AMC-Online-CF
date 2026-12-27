@@ -106,17 +106,6 @@
 
     <p v-if="error" class="text-danger text-sm basis-full">{{ error }}</p>
 
-    <!-- Themed replacement for native confirm()/prompt() on export + delete.
-         A fresh instance per ask (keyed) so the input field re-initialises. -->
-    <ConfirmDialog
-      v-if="dialog"
-      :key="dialogKey"
-      v-bind="dialog"
-      @confirm="(v?: string) => settleDialog('confirm', v)"
-      @discard="() => settleDialog('discard')"
-      @cancel="() => settleDialog('cancel')"
-    />
-
     <ConflictDialog
       v-if="conflictFor"
       :catalog="conflictFor"
@@ -124,6 +113,18 @@
       :on-resolved="onConflictResolved"
     />
   </div>
+
+  <!-- Themed replacement for native confirm()/prompt() on export + delete.
+       A fresh instance per ask (keyed) so the input field re-initialises. Outside
+       the v-if/v-else: a running export may ask after a library was opened. -->
+  <ConfirmDialog
+    v-if="dialog"
+    :key="dialogKey"
+    v-bind="dialog"
+    @confirm="(v?: string) => settleDialog('confirm', v)"
+    @discard="() => settleDialog('discard')"
+    @cancel="() => settleDialog('cancel')"
+  />
 </template>
 
 <script setup lang="ts">
@@ -197,6 +198,7 @@ const checking = ref(false);
 type DialogReq = {
   title: string;
   message?: string;
+  items?: string[];
   confirmLabel?: string;
   discardLabel?: string;
   cancelLabel?: string;
@@ -307,7 +309,10 @@ async function onReimport(c: CatalogRow) {
         `Replace the contents of "${c.name || "(untitled)"}" with its cloud file? ` +
         (pending
           ? `${pending} unsynced change${pending === 1 ? "" : "s"} will be lost.`
-          : "This library has no unsynced changes."),
+          : "This library has no unsynced changes.") +
+        (c.text_encoding !== "utf-8"
+          ? ' Letters that the .amc file can\'t store come back as their replacement (such as "a" for "ā").'
+          : ""),
       confirmLabel: "Re-import",
       danger: pending > 0,
     });
@@ -450,6 +455,21 @@ async function onExport(c: CatalogRow) {
   }
 }
 
+/** Films with characters the file's codepage lacks: export anyway? */
+async function confirmInexact(titles: string[]): Promise<boolean> {
+  const n = titles.length;
+  const res = await ask({
+    title: "Some characters can't be saved exactly",
+    message:
+      `${n} film${n === 1 ? " contains" : "s contain"} characters that this library's .amc file can't store. ` +
+      'The exported file will have the closest match instead (such as "a" for "ā"), or "?" where there is none. ' +
+      "Only the exported file is affected; your library here keeps the original text.",
+    items: titles,
+    confirmLabel: "Download anyway",
+  });
+  return res.action === "confirm";
+}
+
 async function downloadLocal(c: CatalogRow) {
   busyId.value = c.id;
   busyKind.value = "export";
@@ -459,8 +479,10 @@ async function downloadLocal(c: CatalogRow) {
     await downloadAmcFile(c.id, c.name || "catalog", {
       ...session(),
       onProgress: setBusy,
+      confirmInexact,
     });
   } catch (e) {
+    if ((e as Error).name === "AbortError") return; // declined in confirmInexact
     await refresh({ silent: true }); // it may be refused for a state the list does not show yet; clears `error`
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
