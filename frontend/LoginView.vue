@@ -83,9 +83,9 @@ async function onSubmit() {
     }
     emit("authed");
   } catch (e) {
-    error.value = props.setupMode
-      ? "Could not create the account. It may already exist."
-      : "Invalid username or password.";
+    const { status, message } = e as Error & { status?: number };
+    if (props.setupMode) error.value = "Could not create the account. It may already exist.";
+    else error.value = status === 401 ? "Invalid username or password." : message;
   } finally {
     busy.value = false;
   }

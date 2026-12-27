@@ -128,7 +128,7 @@ export:   browser: GET bundle(D1) → fetch posters(R2) → rowsToCatalog → se
 │   └── SettingsDialog.vue  ← light/dark mode (device-local) + per-user field visibility (desktop/mobile) + search field + duplicate-warning field + series-count rule + rating source + streaming region + subscriptions filter (`streaming_mine_only`/`streaming_subs`) + OMDb/TMDB keys → user_settings
 ├── scripts/            ← predev hooks: ensure-dist (assets placeholder) + seed-local-db (auto-seed emulated D1)
 ├── setup.sh            ← one-shot bootstrap: provision D1+R2, inject db id, apply schema, set secrets via stdin, deploy
-├── wrangler.jsonc      ← Worker config: D1 (DB), R2 (R2), assets (ASSETS) bindings
+├── wrangler.jsonc      ← Worker config: D1 (DB), R2 (R2), assets (ASSETS), login rate limit (LOGIN_LIMITER) bindings
 ├── vite.config.ts      ← frontend build + megajs node-polyfill wiring + /api dev proxy
 ├── tsconfig.json
 ├── SYNC.md             ← cloud sync: revisions, status derivation, conflicts (rule 16)
@@ -240,8 +240,10 @@ and **HS256 JWT via WebCrypto HMAC** for tokens. Hash format is self-describing:
 `pbkdf2-sha256$<iters>$<salt-b64>$<key-b64>`. Access token (1 h) in the response
 body; refresh token (7 d) in an `HttpOnly; Secure; SameSite=Strict;
 Path=/api/auth` cookie. Login verifies against a dummy hash for unknown emails to
-keep timing uniform. Set the signing secret with `wrangler secret put
-AUTH_SECRET`. The self-hosted app's **trusted-IP bypass is intentionally dropped**.
+keep timing uniform. The optional `LOGIN_LIMITER` binding (10 attempts per minute
+per client IP, IPv6: per /64, then 429) is checked before D1 and PBKDF2; its counters are per
+Cloudflare location and eventually consistent, so it is not an exact cap. Set the
+signing secret with `wrangler secret put AUTH_SECRET`. The self-hosted app's **trusted-IP bypass is intentionally dropped**.
 **Registration is first-run only (pm-style bootstrap):** `POST /api/auth/register`
 works while `users` is empty, then returns 403 — one deploy is one operator.
 `GET /api/auth/status` → `{ needs_setup }` drives the browser gate (create vs.

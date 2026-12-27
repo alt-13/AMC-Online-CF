@@ -71,7 +71,7 @@ touches at most a handful of D1 rows and one poster — so 128 MB is never in pl
 | `frontend/OmdbDialog.vue` | browser | search IMDb, pick a title, fetch OMDb metadata → emit patch + poster URL |
 | `frontend/SettingsDialog.vue` | browser | per-user field visibility (desktop/mobile) + search field; persists to `user_settings` |
 | `setup.sh` | — | one-shot bootstrap: provision D1+R2, inject db id, apply schema, set secrets via stdin, deploy |
-| `wrangler.jsonc` | — | Worker config (D1 + R2 + static-asset bindings) |
+| `wrangler.jsonc` | — | Worker config (D1 + R2 + static-asset + login rate-limit bindings) |
 
 Cloud sync (revision counters, status derivation, conflicts, re-import) has its
 own doc: [`SYNC.md`](SYNC.md).
@@ -118,6 +118,10 @@ Implementation (`worker/auth.ts`):
   swaps that cookie for a fresh access token on boot.
 - Login runs the verify even for unknown emails (against a dummy hash) to keep
   timing uniform.
+- Login attempts are limited to 10 per minute per client IP (IPv6: per /64) by the optional
+  [rate limiting binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)
+  `LOGIN_LIMITER`, checked before D1 and PBKDF2. Its counters are per Cloudflare
+  location and eventually consistent, so it slows guessing but is not an exact cap.
 
 Every `/api/*` route except `/api/auth/*` requires a valid Bearer access token;
 the resolved `sub` replaces the old `x-tenant-id` header. The single-operator
@@ -151,7 +155,7 @@ All routes except `/api/auth/*` require `Authorization: Bearer <access_token>`.
 |---|---|
 | `GET /api/auth/status` | `{ needs_setup }` — true only on first run (no account yet) |
 | `POST /api/auth/register` | first-run only: create the account, return access token + set refresh cookie (403 once one exists) |
-| `POST /api/auth/login` | verify credentials, return access token + set refresh cookie |
+| `POST /api/auth/login` | verify credentials, return access token + set refresh cookie (429 after too many attempts) |
 | `POST /api/auth/refresh` | swap refresh cookie for a fresh access token |
 | `POST /api/auth/logout` | clear the refresh cookie |
 | `PUT /api/import/poster` (`x-poster-key`, raw body) | store one poster in R2 |

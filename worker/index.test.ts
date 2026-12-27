@@ -6,7 +6,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "./index";
-import { createAccessToken } from "./auth";
+import { createAccessToken, hashPassword } from "./auth";
 import type { Env } from "./db";
 import { importAmcFile, type AuthedFetch } from "../browser/import";
 import { exportAmcFile } from "../browser/export";
@@ -528,6 +528,64 @@ it.each(["{oops", "null", "1"])("answers 401 to a signed token whose payload is 
   const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(data)));
   token = `${data}.${b64(String.fromCharCode(...sig))}`;
   expect((await send("/api/catalogs")).status).toBe(401);
+});
+
+describe("login rate limit", () => {
+  const login = (ip: string) =>
+    worker.fetch(
+      new Request("http://x/api/auth/login", {
+        method: "POST",
+        headers: { "cf-connecting-ip": ip },
+        body: JSON.stringify({ email: "a", password: "right-password" }),
+      }),
+      env,
+    );
+  beforeEach(async () => {
+    sql.prepare("UPDATE users SET password_hash = ?").run(await hashPassword("right-password"));
+  });
+
+  it("answers 429 over the limit, per IP, without a user lookup or password check", async () => {
+    const seen = new Map<string, number>();
+    env.LOGIN_LIMITER = {
+      limit: async ({ key }) => {
+        seen.set(key, (seen.get(key) ?? 0) + 1);
+        return { success: seen.get(key)! <= 1 };
+      },
+    };
+    expect((await login("1.1.1.1")).status).toBe(200);
+
+    const lookup = vi.spyOn(env.DB, "prepare");
+    const hash = vi.spyOn(crypto.subtle, "deriveBits");
+    try {
+      const res = await login("1.1.1.1");
+      expect(res.status).toBe(429);
+      expect(await res.json()).toEqual({ error: expect.stringContaining("Too many login attempts") });
+      expect(lookup).not.toHaveBeenCalled();
+      expect(hash).not.toHaveBeenCalled();
+
+      expect((await login("2.2.2.2")).status).toBe(200);
+      expect(hash).toHaveBeenCalled(); // the spy does see a real check
+    } finally {
+      hash.mockRestore();
+    }
+  });
+
+  it.each([
+    ["2001:db8:1:2::1", "2001:db8:1:2:a:b:c:d", "2001:db8:1:3::1"],
+    ["2001:db8:1::1", "2001:db8:1:0:a:b:c:d", "2001:db8:1:1::1"], // `::` hides part of the /64
+    ["2001:db8::1", "2001:db8:0:0:1::", "2001:db8:0:1::1"],
+    ["1.2.3.0", "1.2.3.0", "1.2.3.4"],
+  ])("counts %s and %s together, %s apart", async (a, b, other) => {
+    const keys: string[] = [];
+    env.LOGIN_LIMITER = { limit: async ({ key }) => ({ success: keys.push(key) < 0 }) };
+    for (const ip of [a, b, other]) await login(ip);
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).not.toBe(keys[0]);
+  });
+
+  it("works without the binding", async () => {
+    expect((await login("1.1.1.1")).status).toBe(200);
+  });
 });
 
 it("migration 0006 drops a baseline that an old check moved onto a changed file", () => {

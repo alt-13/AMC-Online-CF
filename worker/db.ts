@@ -18,6 +18,8 @@ export interface Env {
   DB: D1Database;
   R2: R2Bucket;
   ASSETS: Fetcher;
+  /** Limits login attempts. Optional: without the binding, login is unlimited. */
+  LOGIN_LIMITER?: RateLimit;
   /** HS256 / PBKDF2 secret. Set with: wrangler secret put AUTH_SECRET */
   AUTH_SECRET: string;
   /** Optional separate key for encrypting stored cloud credentials. Falls back

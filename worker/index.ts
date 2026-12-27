@@ -894,6 +894,11 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
 
 // --- auth routes -----------------------------------------------------------
 
+/** IPv4 as is, IPv6 as its /64: one client owns the whole /64 and can rotate
+ *  through it. Trailing zero groups go, as `::` may or may not have hidden them. */
+const ipKey = (ip: string): string =>
+  ip.split("::")[0].split(":").slice(0, 4).join(":").replace(/(:0)+$/, "");
+
 async function authRoute(
   req: Request,
   env: Env,
@@ -930,6 +935,9 @@ async function authRoute(
 
   // POST /api/auth/login  { username|email, password }
   if (p === "/api/auth/login" && m === "POST") {
+    // Before D1 and PBKDF2, so a blocked guess costs neither.
+    const limited = await env.LOGIN_LIMITER?.limit({ key: ipKey(req.headers.get("cf-connecting-ip") ?? "") });
+    if (limited?.success === false) return err(429, "Too many login attempts. Wait a minute and try again.");
     const body = (await req.json()) as { email?: string; username?: string; password?: string };
     const email = body.email ?? body.username ?? "";
     const user = await db.getUserByEmail(env, email);

@@ -50,6 +50,18 @@
     }
   ],
 
+  // Password guesses per client IP, IPv6: per /64 (POST /api/auth/login). The counters are
+  // per Cloudflare location and eventually consistent, so this slows guessing
+  // down but is not an exact cap. `period` can only be 10 or 60 seconds.
+  "ratelimits": [
+    {
+      "name": "LOGIN_LIMITER",
+      // Any integer, but Workers on one account that use the same id share counters.
+      "namespace_id": "7301",
+      "simple": { "limit": 10, "period": 60 }
+    }
+  ],
+
   // The built Vue frontend is served as static assets; the Worker handles /api/*.
   // Built by `npm run build` (vite.config.ts) -> ./dist.
   "assets": {
