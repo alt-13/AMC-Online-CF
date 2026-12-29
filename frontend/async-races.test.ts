@@ -1326,6 +1326,19 @@ describe("settings that were never loaded", () => {
     expect(s.error).toBe("");
   });
 
+  it("pickScope keeps what another device changed, and saves nothing when it can't read that", async () => {
+    const get = vi.fn(async () => structuredClone(fields.DEFAULT_SETTINGS));
+    const { s, api } = await mountList({}, { get });
+    get.mockRejectedValueOnce(new Error("offline"));
+    await s.pickScope("year");
+    expect(api.save).not.toHaveBeenCalled();
+    expect(s.searchField).toBe("year");
+    get.mockResolvedValue(stored as fields.AppSettings);
+    await s.pickScope("country");
+    expect(api.save).toHaveBeenCalledWith({ ...stored, search_field: "country" });
+    expect(s.settings.rating_source).toBe("rt");
+  });
+
   it("the Settings dialog refuses to save them until a retry loads them", async () => {
     const get = vi.fn().mockRejectedValue(new Error("offline"));
     const save = vi.fn(async (x: unknown) => x);

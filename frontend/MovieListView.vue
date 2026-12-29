@@ -338,7 +338,7 @@ const movies = ref<MovieRow[]>([]);
 const defs = ref<CustomFieldDefRow[]>([]);
 const settings = ref<AppSettings>(structuredClone(DEFAULT_SETTINGS));
 // False while `settings` holds the defaults because the stored ones could not be
-// read. A save replaces the whole blob, so it must not happen in that state.
+// read, so the user can be told that changes are not saved.
 const settingsLoaded = ref(false);
 const loading = ref(true);
 const error = ref("");
@@ -597,9 +597,9 @@ async function pickScope(value: string) {
   settings.value = { ...settings.value, search_field: value };
   // Persist like the self-hosted control; searching still works in-memory if it fails.
   try {
-    if (!settingsLoaded.value) {
-      onSettings({ ...((await settingsApi.get()) as AppSettings), search_field: value });
-    }
+    // A save replaces everything, so start from what is stored now: another device may have changed it.
+    const stored = (await settingsApi.get()) as AppSettings;
+    onSettings({ ...stored, search_field: settings.value.search_field }); // the newest pick
     await settingsApi.save(settings.value);
   } catch {
     if (!settingsLoaded.value) error.value = SETTINGS_NOT_LOADED;

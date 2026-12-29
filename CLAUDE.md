@@ -316,7 +316,9 @@ JSON blob. The Worker's `DEFAULT_SETTINGS` in `worker/index.ts` is spread
 *under* the parsed blob on GET, so adding a key there + to `AppSettings`/
 `DEFAULT_SETTINGS` in `frontend/fields.ts` backfills every existing user. Keep
 the two in sync — they are the same shape written twice. A save replaces the
-whole blob, so never save settings that were not successfully loaded first.
+whole blob, so never save settings that were not successfully loaded first, and
+re-read them right before a one-key save (`pickScope`): another device may have
+changed the rest.
 
 **15. Poster keys are content-addressed and immutable.**
 `{tenant}/{catalog}/blobs/{sha256}.jpg` (`amc/posterkey.ts`). The key IS the hash,
