@@ -4,7 +4,7 @@
   // First time?  ./setup.sh   — provisions everything below, prompts
   //   for the secrets, and deploys. The manual steps here are the fallback.
   //
-  // Deploy:  npx wrangler deploy
+  // Deploy:  npm run deploy
   // Local:   npx wrangler dev
   //
   // Provision the bindings once before first deploy:
