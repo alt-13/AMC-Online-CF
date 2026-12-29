@@ -38,10 +38,9 @@ export function setSession(tenantId: string, authHeader?: string): void {
  */
 export function session(): {
   tenantId: string;
-  authHeader?: string;
   fetcher: AuthedFetch;
 } {
-  return { tenantId: _tenantId, authHeader: _authHeader, fetcher: authedFetch };
+  return { tenantId: _tenantId, fetcher: authedFetch };
 }
 
 const requestError = (action: string, res: Response): Promise<Error> =>

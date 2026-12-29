@@ -25,15 +25,13 @@ export type AuthedFetch = (
 
 export interface ExportOptions {
   tenantId: string;
-  authHeader?: string;
   onProgress?: (done: number, total: number, phase: ExportPhase) => void;
   /**
    * Request function to use. Export fetches one poster per movie, so a big
    * catalog can run past the access-token TTL; the app passes its `authedFetch`,
-   * which reads the CURRENT token per request and refreshes on a 401. Falls back
-   * to plain fetch with the (frozen) `authHeader` for tests/standalone use.
+   * which reads the CURRENT token per request and refreshes on a 401.
    */
-  fetcher?: AuthedFetch;
+  fetcher: AuthedFetch;
   /** Rows per bundle page. Pages are fetched concurrently; keep it large enough
    *  that a big catalog is a handful of requests, not hundreds. */
   pageSize?: number;
@@ -75,15 +73,6 @@ interface ExportBundle {
   extras: ExtraRow[];
 }
 
-function headers(o: ExportOptions): HeadersInit {
-  return o.authHeader ? { authorization: o.authHeader } : {};
-}
-
-/** The caller's authed fetch, or a plain-fetch fallback using `authHeader`. */
-function requester(o: ExportOptions): AuthedFetch {
-  return o.fetcher ?? ((path, init = {}) => fetch(path, { ...init, headers: headers(o) }));
-}
-
 /** Titles of the films with text (extras included) that the codepage can't hold.
  *  Library-level text needs no check: only an import writes it, so it always fits. */
 function inexactFilms({ catalog, movies, extras }: ExportBundle): string[] {
@@ -107,7 +96,7 @@ async function buildInternal(
   opts: ExportOptions,
   wholeOnly = false,
 ): Promise<{ blob: Blob; contentRev: number }> {
-  const send = requester(opts);
+  const send = opts.fetcher;
   const pageSize = opts.pageSize ?? 500;
   const base = `/api/catalog/${encodeURIComponent(catalogId)}/export`;
 

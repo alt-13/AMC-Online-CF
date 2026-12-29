@@ -26,15 +26,12 @@ export type AuthedFetch = (
 
 export interface ImportOptions {
   tenantId: string;
-  /** Authorization header value ("Bearer …"). */
-  authHeader?: string;
   /**
    * Request function to use. An import issues one request per poster, so it can
    * run past the access-token TTL; the app passes its `authedFetch`, which reads
-   * the CURRENT token per request and refreshes on a 401. Without it we fall back
-   * to plain fetch with the (frozen) `authHeader` — fine for tests/standalone use.
+   * the CURRENT token per request and refreshes on a 401.
    */
-  fetcher?: AuthedFetch;
+  fetcher: AuthedFetch;
   /** Movies per commit request. Keep small to respect the Free-plan CPU cap. */
   chunkSize?: number;
   /** Progress callback: (done, total, phase). "reading" = parsing the binary
@@ -84,18 +81,6 @@ export interface ImportOptions {
    *  revision counts this import's own writes only, so an edit made elsewhere
    *  while it ran stays pending. */
   onCommitted?: (s: { synced_rev: number; reimport?: number }) => void;
-}
-
-function headers(o: ImportOptions, extra: Record<string, string> = {}): HeadersInit {
-  return o.authHeader ? { ...extra, authorization: o.authHeader } : extra;
-}
-
-/** The caller's authed fetch, or a plain-fetch fallback using `authHeader`. */
-function requester(o: ImportOptions): AuthedFetch {
-  return (
-    o.fetcher ??
-    ((path, init = {}, extra = {}) => fetch(path, { ...init, headers: headers(o, extra) }))
-  );
 }
 
 /** How many poster PUTs to keep in flight at once. Enough to hide round-trip
@@ -193,7 +178,7 @@ export async function importAmcFile(file: Blob, opts: ImportOptions): Promise<st
   // sequence of independent requests with no server-side transaction.
   const reimport = !!opts.reimportInto;
   const catalogId = opts.reimportInto ?? opts.catalogId ?? crypto.randomUUID();
-  const send = requester(opts);
+  const send = opts.fetcher;
 
   try {
     // Parse the binary, detect its codepage and flatten it to rows — all in one
