@@ -111,7 +111,8 @@ nothing written once a newer one began. A client without a token is not checked.
 A new import is marked unfinished too, from the request that creates the library
 until `POST /api/import/finish`, before `supersede` drops older copies. Its token is
 the constant -1 in `synced_rev`, so a re-import into the unfinished library ("Take
-remote") overtakes it, and the overtaken import must not roll the library back.
+remote") overtakes it. The overtaken import must not roll the library back:
+`/api/import/abort` answers 409.
 Finishing leaves `content_hash` NULL and `synced_rev` 0, as if never marked. An
 interrupted one is recovered by importing the cloud file again, or, for an uploaded
 file, by deleting the library and importing again. A client that does not ask for the

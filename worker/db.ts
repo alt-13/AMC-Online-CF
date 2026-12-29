@@ -243,7 +243,9 @@ export async function insertCatalog(env: Env, c: CatalogRow, unfinished: boolean
 export async function finishNewImport(env: Env, id: string): Promise<boolean> {
   const row = await env.DB.prepare(
     `UPDATE catalogs SET synced_rev = 0, content_hash = NULL
-      WHERE id = ? AND synced_rev = ? AND content_hash = '' RETURNING id`,
+      WHERE id = ? AND ((synced_rev = ? AND content_hash = '')
+         OR (synced_rev = 0 AND content_hash IS NULL)) -- already finished: a repeated request
+      RETURNING id`,
   )
     .bind(id, NEW_IMPORT)
     .first();

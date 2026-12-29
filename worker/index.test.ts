@@ -274,6 +274,24 @@ describe("a new import", () => {
     expect((await send(`/api/import/finish?catalogId=${id}`, { method: "POST" })).status).toBe(409);
   });
 
+  it("overtaken by a finished re-import is not rolled back when its own request fails", async () => {
+    let id = "";
+    const fetcher = beforeBatch(1, async () => {
+      id = (await api("/api/catalogs"))[0].id;
+      let done = {};
+      await importBytes(source, { reimportInto: id, onCommitted: (s: object) => { done = s; } });
+      await api(`/api/catalog/${id}/sync-state`, "POST", { ...sync, ...done });
+      throw new Error("Failed to fetch");
+    });
+    await expect(importBytes(source, { chunkSize: 1, fetcher })).rejects.toThrow("Failed to fetch");
+    expect(await downloaded(id)).toEqual(source);
+  });
+
+  it("can be finished twice, as a repeated request does", async () => {
+    const id = await importBytes(source);
+    expect((await send(`/api/import/finish?catalogId=${id}`, { method: "POST" })).status).toBe(200);
+  });
+
   it("works without the mark for a client that does not ask for it", async () => {
     const fetcher: AuthedFetch = (path, init = {}, ...rest) =>
       send(path, { ...init, body: typeof init.body === "string" ? init.body.replace(',"unfinished":true', "") : init.body }, ...rest);

@@ -350,6 +350,9 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
   if (p === "/api/import/abort" && m === "POST") {
     const catalogId = url.searchParams.get("catalogId");
     if (!catalogId) return err(400, "missing catalogId");
+    // A re-import has taken the library over: these films are no longer the failed import's.
+    const cat = await db.getCatalog(env, t, catalogId);
+    if (cat && cat.content_hash !== null && cat.synced_rev !== db.NEW_IMPORT) return superseded();
     const next = await purgeCatalog(env, t, catalogId, url.searchParams.get("cursor") ?? undefined);
     return json({ next });
   }
