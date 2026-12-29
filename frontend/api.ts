@@ -8,6 +8,7 @@ import type { CatalogRow, CustomFieldDefRow, MovieRow } from "../amc/mapping";
 import { sha256Hex, blobKey, isBlobKey } from "../amc/posterkey";
 import { sweepAll } from "../browser/sweep";
 import { serverError } from "../browser/servererror";
+import { dateToDelphi } from "./fields";
 
 export type { CatalogRow, CustomFieldDefRow, MovieRow };
 export { importAmcFile } from "../browser/import";
@@ -309,7 +310,8 @@ export const cf = {
   },
 
   /** Create a movie in a catalog. The Worker assigns the next on-disk number;
-   *  pass any editable columns to prefill (e.g. an OMDb patch). Also carries
+   *  pass any editable columns to prefill (e.g. an OMDb patch). Date Added
+   *  defaults to today here: the Worker only knows the UTC day. Also carries
    *  the catalog's new content_rev so the caller's sync button stays accurate
    *  without re-fetching the catalog row. */
   createMovie: async (
@@ -318,7 +320,7 @@ export const cf = {
   ): Promise<MovieRow & { content_rev?: number }> => {
     const res = await authedFetch(`/api/catalog/${encodeURIComponent(catalogId)}/movies`, {
       method: "POST",
-      body: JSON.stringify(patch),
+      body: JSON.stringify({ ...patch, date: patch.date ?? dateToDelphi(new Date()) }),
     }, { "content-type": "application/json" });
     if (!res.ok) throw await requestError("create movie", res);
     return res.json() as Promise<MovieRow & { content_rev?: number }>;

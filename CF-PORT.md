@@ -166,7 +166,7 @@ All routes except `/api/auth/*` require `Authorization: Bearer <access_token>`.
 | `GET /api/catalog/:id/info` | catalog header + defs + movie count |
 | `GET /api/catalog/:id/movies?limit=&offset=` | one bounded page of grid metadata + `total` (client walks pages) |
 | `GET /api/catalog/:id/export?part=meta\|movies\|extras` | the row bundle (poster keys, no bytes) — **paged, `part` required** |
-| `POST /api/catalog/:id/movies` | create a movie: next on-disk `number` + schema defaults + patch |
+| `POST /api/catalog/:id/movies` | create a movie: next on-disk `number` + schema defaults + patch (the browser sends its local day as `date`; the Worker falls back to the UTC day) |
 | `POST /api/catalog/:id/supersede` | after a cloud re-pull, drop older catalogs sharing this one's `source_ref` |
 | `DELETE /api/catalog/:id` | delete a catalog (+ all its movies/extras/posters) |
 | `GET /api/movies/:id` | movie detail + extras |

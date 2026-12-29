@@ -33,7 +33,8 @@ const CREATABLE: Array<keyof MovieRow> = [
 /**
  * Assemble a complete MovieRow for INSERT. `id`/`catalog_id`/`number` come from
  * the server; scalar columns start at the schema defaults and are overlaid with
- * whatever usable values the patch provides. `date` defaults to today.
+ * whatever usable values the patch provides. `date` defaults to today in UTC;
+ * the app sends its local day.
  */
 export function newMovieRow(
   id: string,
