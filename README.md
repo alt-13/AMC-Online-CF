@@ -94,6 +94,9 @@ Run the tests (parser round-trips, auth crypto, OMDb parsers, cloud connectors):
 npm test
 ```
 
+GitHub Actions runs the tests, typechecks and build on pull requests and pushes to
+`main`. It only reports failures: it does not stop Cloudflare's deploy-on-push build.
+
 ## Deploy
 
 One command on a fresh Cloudflare account provisions everything, sets the secret,

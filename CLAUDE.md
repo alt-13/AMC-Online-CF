@@ -127,6 +127,7 @@ export:   browser: GET bundle(D1) → fetch posters(R2) → rowsToCatalog → se
 │   ├── SERIES-RULES.md     ← why "series" is user-configured, and the planned rule kinds
 │   └── SettingsDialog.vue  ← light/dark mode (device-local) + per-user field visibility (desktop/mobile) + search field + duplicate-warning field + series-count rule + rating source + streaming region + subscriptions filter (`streaming_mine_only`/`streaming_subs`) + OMDb/TMDB keys → user_settings
 ├── scripts/            ← predev hooks: ensure-dist (assets placeholder) + seed-local-db (auto-seed emulated D1)
+├── .github/workflows/test.yml ← CI: tests, typechecks, build on PRs + pushes to main (reports only, does not gate Cloudflare's deploy)
 ├── setup.sh            ← one-shot bootstrap: provision D1+R2, inject db id, apply schema, set secrets via stdin, deploy
 ├── wrangler.jsonc      ← Worker config: D1 (DB), R2 (R2), assets (ASSETS), login rate limit (LOGIN_LIMITER) bindings
 ├── vite.config.ts      ← frontend build + megajs node-polyfill wiring + /api dev proxy
