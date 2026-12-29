@@ -26,7 +26,7 @@
 // user; publishing one would need Google's verification.
 
 import { isAmcName, splitAmcPath } from "../browser/cloudpath";
-import { oauthConnect, type OAuthSession, type PkceOptions } from "./oauthpkce";
+import { authedFetch, oauthConnect, type OAuthSession, type PkceOptions } from "./oauthpkce";
 import { streamToBytes } from "./cloudstream";
 import { formatSourceRef, splitLocator } from "./cloudref";
 import type {
@@ -72,20 +72,9 @@ type DriveSession = OAuthSession;
 
 const asSession = (s: unknown) => s as DriveSession;
 
-/**
- * One Drive request. Retries ONCE on 401 with a fresh token: an access token
- * lives about an hour and a poster-heavy catalog can take longer than that to
- * upload, so expiry mid-transfer is expected rather than exceptional. The
- * renewal is a refresh grant, so it is silent (see oauthpkce.ts).
- */
+/** One Drive request, with authedFetch's 401 retry. */
 async function api(s: DriveSession, url: string, init: RequestInit = {}): Promise<Response> {
-  const send = () =>
-    fetch(url, { ...init, headers: { ...init.headers, Authorization: `Bearer ${s.token}` } });
-  let res = await send();
-  if (res.status === 401) {
-    s.token = await s.request();
-    res = await send();
-  }
+  const res = await authedFetch(s, url, init);
   if (!res.ok) throw new DriveError(await driveError(res), res.status);
   return res;
 }

@@ -363,7 +363,8 @@ Tests: `connector-dropbox.test.ts` (session chunking + overwrite commit, ASCII-e
 
 `frontend/cloudstream.ts` holds the one download-stream loop the REST connectors
 use (preallocate to the known size, clamp writes, report progress);
-`frontend/oauthpkce.ts` holds the one OAuth flow all three REST connectors use.
+`frontend/oauthpkce.ts` holds the one OAuth flow and the one
+retry after a 401 (`authedFetch`) all three REST connectors use.
 
 **Silent reconnect (all three REST providers).** Every grant asks for offline
 access — `access_type=offline` (Google), `offline_access` (Microsoft),

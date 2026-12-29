@@ -6,7 +6,10 @@
 // grant is gone.
 
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { oauthConnect, type PkceOptions } from "./oauthpkce";
+import { authedFetch, oauthConnect, type PkceOptions } from "./oauthpkce";
+import { driveConnector } from "./connector-drive";
+import { onedriveConnector } from "./connector-onedrive";
+import { dropboxConnector } from "./connector-dropbox";
 
 const OPTS: PkceOptions = {
   label: "Test",
@@ -119,5 +122,38 @@ describe("oauthConnect", () => {
     stubPopupBlocked();
     await expect(oauthConnect(OPTS, {})).rejects.toThrow(/popup was blocked/);
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe("authedFetch", () => {
+  it("renews once on a 401 and re-sends the same request", async () => {
+    const sent: RequestInit[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      sent.push(init);
+      return new Response(null, { status: sent.length === 1 ? 401 : 200 });
+    });
+    const s = { token: "old", request: vi.fn(async () => "new") };
+    const res = await authedFetch(s, "https://api.example", {
+      method: "POST", headers: { "X-Arg": "a" }, body: "data",
+    });
+    expect(res.status).toBe(200);
+    expect(s.request).toHaveBeenCalledTimes(1);
+    expect(s.token).toBe("new");
+    expect(sent).toEqual(["old", "new"].map((t) => ({
+      method: "POST", headers: { "X-Arg": "a", Authorization: `Bearer ${t}` }, body: "data",
+    })));
+  });
+
+  it.each([
+    ["DriveError", driveConnector],
+    ["GraphError", onedriveConnector],
+    ["DropboxError", dropboxConnector],
+  ])("a second 401 surfaces as a %s", async (name, connector) => {
+    const fetched = vi.fn(async () => new Response("no", { status: 401 }));
+    vi.stubGlobal("fetch", fetched);
+    const s = { token: "old", request: vi.fn(async () => "new") };
+    await expect(connector.listAmc(s, "/a.amc", false)).rejects.toMatchObject({ name, status: 401 });
+    expect(s.request).toHaveBeenCalledTimes(1);
+    expect(fetched).toHaveBeenCalledTimes(2);
   });
 });

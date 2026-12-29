@@ -103,7 +103,7 @@ export:   browser: GET bundle(D1) → fetch posters(R2) → rowsToCatalog → se
 │   ├── connector-drive.ts ← Google Drive behind the seam (REST + PKCE popup, resumable upload)
 │   ├── connector-onedrive.ts ← OneDrive behind the seam (Graph REST + PKCE popup, no MSAL)
 │   ├── connector-dropbox.ts ← Dropbox behind the seam (REST + PKCE popup, path-addressed, no SDK)
-│   ├── oauthpkce.ts       ← the OAuth code+PKCE popup + silent refresh-token renewal all three REST connectors share
+│   ├── oauthpkce.ts       ← the OAuth code+PKCE popup + silent refresh-token renewal + the retry after a 401 (`authedFetch`) all three REST connectors share
 │   ├── cloudstream.ts     ← the one progress-reporting download-stream loop both REST connectors share
 │   ├── cloud.ts        ← bridge: connector ↔ import/export; per-user cloud config + remember-me. PROVIDER-FREE
 │   ├── cloudref.ts     ← catalog ↔ remote-file reference bookkeeping (source_ref/locator parsing)

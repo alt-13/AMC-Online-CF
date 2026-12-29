@@ -221,3 +221,22 @@ export async function oauthConnect(
   await s.request();
   return s;
 }
+
+/**
+ * One authorized request. Retries ONCE on 401 with a fresh token: an access
+ * token lives about an hour and a poster-heavy catalog can take longer than that
+ * to push, so expiry mid-transfer is expected. The reply may still be an error:
+ * each connector words its provider's own.
+ */
+export async function authedFetch(
+  s: OAuthSession,
+  url: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  const send = () =>
+    fetch(url, { ...init, headers: { ...init.headers, Authorization: `Bearer ${s.token}` } });
+  const res = await send();
+  if (res.status !== 401) return res;
+  s.token = await s.request();
+  return send();
+}

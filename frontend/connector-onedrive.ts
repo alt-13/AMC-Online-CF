@@ -24,7 +24,7 @@
 // sits in the user's own OneDrive.
 
 import { isAmcName, splitAmcPath } from "../browser/cloudpath";
-import { oauthConnect, type OAuthSession, type PkceOptions } from "./oauthpkce";
+import { authedFetch, oauthConnect, type OAuthSession, type PkceOptions } from "./oauthpkce";
 import { streamToBytes } from "./cloudstream";
 import { formatSourceRef, splitLocator } from "./cloudref";
 import type {
@@ -83,20 +83,11 @@ async function graphError(res: Response): Promise<string> {
   return `OneDrive: ${res.status} ${res.statusText}`;
 }
 
-/**
- * One Graph request. Retries ONCE on 401 with a fresh token: an access token
- * lives about an hour and a poster-heavy catalog can take longer than that to
- * push. (Chunk PUTs don't come through here — an upload session URL is
- * pre-authenticated, so the long part of a push needs no token at all.)
- */
+/** One Graph request, with authedFetch's 401 retry. (Chunk PUTs don't come
+ *  through here — an upload session URL is pre-authenticated, so the long part
+ *  of a push needs no token at all.) */
 async function api(s: OneDriveSession, url: string, init: RequestInit = {}): Promise<Response> {
-  const send = () =>
-    fetch(url, { ...init, headers: { ...init.headers, Authorization: `Bearer ${s.token}` } });
-  let res = await send();
-  if (res.status === 401) {
-    s.token = await s.request();
-    res = await send();
-  }
+  const res = await authedFetch(s, url, init);
   if (!res.ok) throw new GraphError(await graphError(res), res.status);
   return res;
 }

@@ -28,7 +28,7 @@
 //  - Endpoint-specific failures are **HTTP 409**, not 404 — see dbxError.
 
 import { isAmcName, splitAmcPath } from "../browser/cloudpath";
-import { oauthConnect, type OAuthSession, type PkceOptions } from "./oauthpkce";
+import { authedFetch, oauthConnect, type OAuthSession, type PkceOptions } from "./oauthpkce";
 import { streamToBytes } from "./cloudstream";
 import { formatSourceRef, splitLocator } from "./cloudref";
 import type {
@@ -98,17 +98,9 @@ const apiArg = (arg: unknown) =>
     (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
   );
 
-/** One request, retried ONCE on 401 with a fresh token: an access token expires
- *  and a poster-heavy catalog can take a long time to push. The renewal is a
- *  refresh grant, so it is silent (see oauthpkce.ts). */
+/** One Dropbox request, with authedFetch's 401 retry. */
 async function send(s: DropboxSession, url: string, init: RequestInit): Promise<Response> {
-  const go = () =>
-    fetch(url, { ...init, headers: { ...init.headers, Authorization: `Bearer ${s.token}` } });
-  let res = await go();
-  if (res.status === 401) {
-    s.token = await s.request();
-    res = await go();
-  }
+  const res = await authedFetch(s, url, init);
   if (!res.ok) throw await dbxError(res);
   return res;
 }
