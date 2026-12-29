@@ -169,11 +169,14 @@ async function existingBlobKeys(send: AuthedFetch, catalogId: string): Promise<S
   }
 }
 
-/** Fail an import step, keeping the 409 of a re-import that a newer one overtook
+/** A re-import, probably from another device, now owns this library's contents. */
+class OvertakenError extends Error {}
+
+/** Fail an import step, keeping the 409 of an import that a newer one overtook
  *  readable. */
 async function stepFailed(step: string, res: Response): Promise<Error> {
   return res.status === 409
-    ? new Error("Another re-import of this library was started, probably on another device, so this one was stopped.")
+    ? new OvertakenError("Another re-import of this library was started, probably on another device, so this one was stopped.")
     : serverError(res, `${step} failed (${res.status})`);
 }
 
@@ -235,7 +238,7 @@ export async function importAmcFile(file: Blob, opts: ImportOptions): Promise<st
     // 1. Create the catalog + custom field definitions — or, for a re-import,
     //    clear the existing catalog's contents, then give the kept row the new
     //    file's header before any of its movies go in.
-    let token: number | undefined; // sent along with every later write of a re-import
+    let token: number | undefined; // sent along with every later write
     if (reimport) {
       // Bounded per request: the route clears a few R2 pages and hands back a
       // cursor, so loop it until the stale (non-blob) objects are gone.
@@ -255,11 +258,13 @@ export async function importAmcFile(file: Blob, opts: ImportOptions): Promise<st
         "/api/import/catalog",
         {
           method: "POST",
-          body: JSON.stringify({ catalog: rows.catalog, customFieldDefs: rows.customFieldDefs }),
+          body: JSON.stringify({ catalog: rows.catalog, customFieldDefs: rows.customFieldDefs, unfinished: true }),
         },
         { "content-type": "application/json" },
       );
       if (!created.ok) throw await serverError(created, `catalog create failed (${created.status})`);
+      // An older Worker sends none: it did not mark the library, so nothing to finish.
+      token = ((await created.json()) as { reimport?: number }).reimport;
     }
 
     // 2. Insert movies in chunks, carrying each chunk's extras alongside.
@@ -293,7 +298,13 @@ export async function importAmcFile(file: Blob, opts: ImportOptions): Promise<st
       await uploadPosters(send, posterJobs.filter((j) => !kept.has(j.key)), opts.onProgress);
     }
 
-    opts.onCommitted?.({ synced_rev: committedRev, reimport: token });
+    // A re-import is finished by the sync state its caller records.
+    if (!reimport && token !== undefined) {
+      const res = await send(`/api/import/finish?catalogId=${encodeURIComponent(catalogId)}`, { method: "POST" });
+      if (!res.ok) throw await stepFailed("finishing the import", res);
+    }
+
+    opts.onCommitted?.({ synced_rev: committedRev, reimport: reimport ? token : undefined });
 
     // 3. For a cloud re-pull that created a NEW catalog, drop older copies of
     //    the same source now that the fresh one is fully committed. A re-import
@@ -328,8 +339,8 @@ export async function importAmcFile(file: Blob, opts: ImportOptions): Promise<st
     // copy may be the .amc on the cloud — purging it on a failed re-import
     // would destroy the user's data. A half-applied re-import is recoverable by
     // retrying (reimport-begin is idempotent), so leave it dirty and surface
-    // the error.
-    if (!reimport) {
+    // the error. Nor once a re-import owns the library: that would purge its films.
+    if (!reimport && !(e instanceof OvertakenError)) {
       try {
         await sweepAll(send, `/api/import/abort?catalogId=${encodeURIComponent(catalogId)}`);
       } catch {

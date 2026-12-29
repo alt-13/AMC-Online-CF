@@ -19,14 +19,14 @@
     :visible="true"
     modal
     :closable="!busy"
-    :header="unfinished ? 'A re-import has not finished' : pending ? 'Both sides have changed' : 'The cloud file has changed'"
+    :header="unfinished ? 'An import has not finished' : pending ? 'Both sides have changed' : 'The cloud file has changed'"
     :style="{ width: 'min(40rem, 92vw)' }"
     :pt="{ footer: { class: 'flex-wrap' } }"
     @update:visible="!busy && emit('close')"
   >
     <p class="text-sm text-muted mb-3">
       <template v-if="unfinished">
-        A re-import of <strong class="text-text">{{ catalog.name || "(untitled)" }}</strong>
+        An import of <strong class="text-text">{{ catalog.name || "(untitled)" }}</strong>
         stopped halfway or is still running on another device, so films may be missing
         here. Pushing is blocked because it would overwrite the complete cloud file. If
         it is still running, let it finish; otherwise take the remote version again,
@@ -144,7 +144,7 @@ const pending = computed(() => {
   return Math.max(0, row.content_rev - row.synced_rev);
 });
 const touched = computed(() => (info.value as { touched_since_sync?: number } | null)?.touched_since_sync ?? 0);
-/** Set by the re-import when it drops the rows, replaced when it completes. */
+/** Set when an import creates the library or drops its rows, cleared when it completes. */
 const unfinished = computed(() => info.value?.content_hash === "");
 const diff = ref<DiffSummary | null>(null);
 /** Bumped when a choice fails: a comparison started before that is outdated. */

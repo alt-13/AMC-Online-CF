@@ -195,6 +195,95 @@ describe("export version", () => {
   });
 });
 
+describe("a new import", () => {
+  const source = amc(library([film(1, "A"), film(2, "B"), film(3, "C")]));
+  const REF = "drive:f:x.amc";
+  const sync = { content_hash: "h", remote_fingerprint: "F", remote_size: 1 };
+  /** Runs `act` once, right before the nth batch of films. */
+  const beforeBatch = (nth: number, act: () => Promise<unknown>): AuthedFetch => {
+    let batches = 0;
+    return async (path, ...rest) => {
+      if (path.startsWith("/api/import/movies") && ++batches === nth) await act();
+      return send(path, ...rest);
+    };
+  };
+  /** The tab dies between the batches: nothing is sent any more, not even the rollback. */
+  const killed = async (over = {}) => {
+    let dead = false;
+    const fetcher: AuthedFetch = async (path, ...rest) => {
+      if (dead) throw new Error("tab closed");
+      const res = await send(path, ...rest);
+      dead = path.startsWith("/api/import/movies");
+      return res;
+    };
+    const before = new Set((await api("/api/catalogs")).map((c: { id: string }) => c.id));
+    await expect(importBytes(source, { chunkSize: 1, fetcher, ...over })).rejects.toThrow("tab closed");
+    return (await api("/api/catalogs")).find((c: { id: string }) => !before.has(c.id)).id as string;
+  };
+
+  it("killed between its batches is refused by the export, and can be deleted", async () => {
+    const id = await killed();
+    expect((await listed(id)).content_hash).toBe("");
+    await expect(downloaded(id)).rejects.toMatchObject({ name: "UnfinishedReimportError", films: 1 });
+    await api(`/api/catalog/${id}`, "DELETE");
+    expect(await downloaded(await importBytes(source))).toEqual(source);
+    expect(await api("/api/catalogs")).toHaveLength(1);
+  });
+
+  it.each([3, 0])("that finished with %i films is not marked", async (n) => {
+    const file = amc(library([film(1, "A"), film(2, "B"), film(3, "C")].slice(0, n)));
+    const onCommitted = vi.fn();
+    const id = await importBytes(file, { chunkSize: 1, sourceRef: REF, onCommitted });
+    expect(await listed(id)).toMatchObject({ content_hash: null, content_rev: n, synced_rev: 0 });
+    expect(onCommitted).toHaveBeenCalledWith({ synced_rev: n });
+    expect(await downloaded(id)).toEqual(file);
+    await api(`/api/catalog/${id}/sync-state`, "POST", { ...sync, synced_rev: n });
+    expect(deriveStatus(await listed(id)).kind).toBe("synced");
+  });
+
+  it("of a cloud file drops the older copy only once it is complete, and an unfinished one then too", async () => {
+    const old = await importBytes(source, { sourceRef: REF });
+    const half = await killed({ sourceRef: REF });
+    expect(await downloaded(old)).toEqual(source);
+    const id = await importBytes(source, { sourceRef: REF });
+    expect((await api("/api/catalogs")).map((c: { id: string }) => c.id)).toEqual([id]);
+    expect([old, half]).not.toContain(id);
+  });
+
+  it("can be completed by a re-import into it", async () => {
+    const id = await killed({ sourceRef: REF });
+    let done = {};
+    await importBytes(source, {
+      reimportInto: id, agreedRev: (await listed(id)).content_rev, onCommitted: (s: object) => { done = s; },
+    });
+    await api(`/api/catalog/${id}/sync-state`, "POST", { ...sync, ...done });
+    expect(deriveStatus(await listed(id)).kind).toBe("synced");
+    expect(await downloaded(id)).toEqual(source);
+  });
+
+  it.each([1, 2])("overtaken by a re-import before batch %i adds no films and does not roll the library back", async (nth) => {
+    const next = amc(library([film(7, "New")]));
+    let id = "";
+    const fetcher = beforeBatch(nth, async () => {
+      id = (await api("/api/catalogs"))[0].id;
+      await importBytes(next, { reimportInto: id });
+    });
+    await expect(importBytes(source, { chunkSize: 1, fetcher })).rejects.toThrow(/Another re-import/);
+    expect(await exported(id)).toEqual(next);
+    expect((await listed(id)).content_hash).toBe(""); // until the re-import records its sync state
+    expect((await send(`/api/import/finish?catalogId=${id}`, { method: "POST" })).status).toBe(409);
+  });
+
+  it("works without the mark for a client that does not ask for it", async () => {
+    const fetcher: AuthedFetch = (path, init = {}, ...rest) =>
+      send(path, { ...init, body: typeof init.body === "string" ? init.body.replace(',"unfinished":true', "") : init.body }, ...rest);
+    const paths: string[] = [];
+    const id = await importBytes(source, { fetcher: (p: string, ...rest: []) => { paths.push(p); return fetcher(p, ...rest); } });
+    expect(paths.some((p) => p.includes("finish") || p.includes("reimport"))).toBe(false);
+    expect(await listed(id)).toMatchObject({ content_hash: null, content_rev: 1, synced_rev: 0 });
+  });
+});
+
 describe("re-import", () => {
   const synced = async (c: AMCCatalog) => {
     const id = await importBytes(amc(c), { sourceRef: "drive:f:x.amc" });
@@ -293,7 +382,7 @@ describe("re-import", () => {
       await expect(importBytes(next, { reimportInto: id, chunkSize: 1, fetcher })).rejects.toThrow();
       failOn = null;
       expect(await titles(id)).toEqual(["B1"]); // what the file would have held
-      await expect(downloaded(id)).rejects.toThrow(/re-import of this library has not finished, so films may be missing/);
+      await expect(downloaded(id)).rejects.toThrow(/import of this library has not finished, so films may be missing/);
       await expect(downloaded(id)).rejects.toBeInstanceOf(UnfinishedReimportError);
       await expect(downloaded(id)).rejects.toMatchObject({ films: 1 });
 

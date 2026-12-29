@@ -41,21 +41,21 @@ export interface ExportOptions {
    *  codepage lacks, with their titles. False rejects with an AbortError. Without
    *  it they are replaced unasked. */
   confirmInexact?: (titles: string[]) => Promise<boolean>;
-  /** Download only: the user chose to export a library whose re-import is unfinished.
+  /** Download only: the user chose to export a library whose import is unfinished.
    *  Posters the server no longer has are then left out instead of failing it. */
   allowIncomplete?: boolean;
   /** Called with how many pictures `allowIncomplete` left out, if any. */
   onMissingPosters?: (count: number) => void;
 }
 
-/** Thrown when a download is refused because a re-import is unfinished. The caller
+/** Thrown when a download is refused because an import, new or repeated, is unfinished. The caller
  *  may offer `allowIncomplete`, unless there are no `films` to export. */
 export class UnfinishedReimportError extends Error {
   constructor(public films: number) {
     super(
-      `A re-import of this library has not finished, so ${films ? "films may be missing" : "there are no films to export"}` +
+      `An import of this library has not finished, so ${films ? "films may be missing" : "there are no films to export"}` +
       " - nothing was exported. If it is still running, let it finish. " +
-      "Otherwise re-import the cloud file, restoring it from a backup first if it is missing.",
+      "Otherwise import the .amc file again, restoring it from a backup first if it is missing.",
     );
     this.name = "UnfinishedReimportError";
   }
@@ -131,7 +131,7 @@ async function buildInternal(
     content_rev: number;
   };
   const meta = await jget<Meta>("part=meta");
-  // '' marks an unfinished re-import; null is a healthy, never synced library.
+  // '' marks an unfinished import; null is a healthy, never synced library.
   if (wholeOnly && meta.catalog.content_hash === "" && !(opts.allowIncomplete && meta.movieCount)) {
     throw new UnfinishedReimportError(meta.movieCount);
   }

@@ -215,20 +215,39 @@ export async function getCatalog(
     .first<CatalogRow>();
 }
 
-export async function insertCatalog(env: Env, c: CatalogRow): Promise<void> {
+/** The token of a new import. Negative, as deleteCatalogContents hands out revisions
+ *  (0 and up): a re-import into the unfinished library must get another one. */
+export const NEW_IMPORT = -1;
+
+/** `unfinished` marks the catalog, like a re-import does (content_hash ''), until
+ *  finishNewImport. Not set by older clients, which never finish theirs. */
+export async function insertCatalog(env: Env, c: CatalogRow, unfinished: boolean): Promise<void> {
   await env.DB.prepare(
     `INSERT INTO catalogs
        (id, tenant_id, version, name, mail, site, description,
         cfp_column_settings, cfp_gui_properties, text_encoding, source_ref,
-        created_at, updated_at, display_name)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        created_at, updated_at, display_name, synced_rev, content_hash)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
   )
     .bind(
       c.id, c.tenant_id, c.version, c.name, c.mail, c.site, c.description,
       c.cfp_column_settings, c.cfp_gui_properties, c.text_encoding ?? "utf-8",
       c.source_ref ?? null, c.created_at, c.updated_at, c.display_name ?? "",
+      unfinished ? NEW_IMPORT : 0, unfinished ? "" : null,
     )
     .run();
+}
+
+/** Every film of a new import is in: leave the row as if it was never marked.
+ *  False, changing nothing, when a re-import has taken the catalog over. */
+export async function finishNewImport(env: Env, id: string): Promise<boolean> {
+  const row = await env.DB.prepare(
+    `UPDATE catalogs SET synced_rev = 0, content_hash = NULL
+      WHERE id = ? AND synced_rev = ? AND content_hash = '' RETURNING id`,
+  )
+    .bind(id, NEW_IMPORT)
+    .first();
+  return row !== null;
 }
 
 /** Other catalogs of this tenant that share a cloud origin key — the ones a
@@ -247,7 +266,7 @@ export async function catalogsBySource(
 }
 
 /** Limits an import write to a catalog's newest re-import. Binds the catalog id
- *  and the token of deleteCatalogContents; null (a new import, an older client)
+ *  and the token of deleteCatalogContents or NEW_IMPORT; null (an older client)
  *  always passes. */
 const CURRENT_REIMPORT =
   `EXISTS (SELECT 1 FROM catalogs WHERE id = ? AND synced_rev = COALESCE(?, synced_rev))`;
@@ -398,7 +417,7 @@ export async function setCatalogSourceRef(
 }
 
 /** Every poster key this catalog's rows still point at (movies + extras), or null
- *  while a re-import is unfinished: its rows are incomplete then. Read in one
+ *  while an import is unfinished: its rows are incomplete then. Read in one
  *  transaction, so a re-import cannot begin or end between the two.
  *  Short strings only — safe to hold in a Worker. */
 export async function referencedPosterKeys(env: Env, catalogId: string): Promise<Set<string> | null> {

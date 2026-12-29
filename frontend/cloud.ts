@@ -611,14 +611,14 @@ export class RemoteMovedError extends Error {
     super({
       conflict: "This library and the cloud file have both changed - resolve before syncing",
       "changed-externally": "The cloud file changed outside the app - re-import or resolve first",
-      unfinished: "A re-import of this library has not finished - nothing was uploaded",
+      unfinished: "An import of this library has not finished - nothing was uploaded",
     }[kind]);
     this.name = "RemoteMovedError";
   }
 }
 
 /** Refuse to push over a remote already known to have moved, unless forced. A
- *  library whose re-import is unfinished (content_hash '') is never pushed. */
+ *  library whose import is unfinished (content_hash '') is never pushed. */
 function refuseIfMoved(row: CatalogRow, force = false): void {
   if (row.content_hash === "") throw new RemoteMovedError("unfinished");
   if (force) return;
@@ -637,7 +637,7 @@ function refuseIfMoved(row: CatalogRow, force = false): void {
  *    the stored baseline describes; the cached verdict may be hours old. No
  *    baseline counts as moved, and a failed lookup fails the push. The rows
  *    compared are the server's, since `catalog` may be stale.
- *  - Not even `force` pushes a library that a re-import has left incomplete, or
+ *  - Not even `force` pushes a library that an import has left incomplete, or
  *    replaced while it was being read.
  */
 export async function syncCatalogToOrigin(
@@ -767,7 +767,7 @@ export async function pushAdoptingOrigin(
       ...session(),
       onProgress: (done, total, phase) => { tx.progress(done, total, phase); onProgress?.(done, total, phase); },
     });
-    refuseIfMoved(await cf.catalogInfo(catalog.id), true); // not even here an unfinished re-import
+    refuseIfMoved(await cf.catalogInfo(catalog.id), true); // not even here an unfinished import
     const remote = await refreshed(provider, conn.session);
     if (!opts.overwrite && (await connector.listAmc(remote, target, false)).length) {
       throw new Error(`"${target}" already exists on ${providerLabel(provider)} — nothing was uploaded`);

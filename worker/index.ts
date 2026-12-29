@@ -256,19 +256,34 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
     return new Response(null, { status: 204 });
   }
 
-  // POST /api/import/catalog — create the catalog + custom field defs
+  // POST /api/import/catalog  { catalog, customFieldDefs, unfinished? }
+  //   Create the catalog + custom field defs. With `unfinished` it stays marked
+  //   until /api/import/finish, and `reimport` is the token its films must carry.
   if (p === "/api/import/catalog" && m === "POST") {
     const body = (await req.json()) as {
       catalog: CatalogRow;
       customFieldDefs: CustomFieldDefRow[];
+      unfinished?: boolean;
     };
     if (body.catalog.tenant_id !== t) return err(403, "tenant mismatch");
     // Trust the server-verified catalog id for the child rows, never the body:
     // a client could otherwise point customFieldDefs at another tenant's catalog.
     const defs = (body.customFieldDefs ?? []).map((d) => ({ ...d, catalog_id: body.catalog.id }));
-    await db.insertCatalog(env, body.catalog);
+    const unfinished = body.unfinished === true;
+    await db.insertCatalog(env, body.catalog, unfinished);
     await db.insertCustomFieldDefs(env, body.catalog.id, defs);
-    return json({ catalogId: body.catalog.id }, 201);
+    return json({ catalogId: body.catalog.id, reimport: unfinished ? db.NEW_IMPORT : undefined }, 201);
+  }
+
+  // POST /api/import/finish?catalogId=  — the last request of a new import: clear
+  //   its `unfinished` mark. 409 once a re-import has taken the catalog over.
+  if (p === "/api/import/finish" && m === "POST") {
+    const catalogId = url.searchParams.get("catalogId");
+    if (!catalogId) return err(400, "missing catalogId");
+    const cat = await db.getCatalog(env, t, catalogId);
+    if (!cat) return err(404, "catalog not found");
+    if (!(await db.finishNewImport(env, cat.id))) return superseded();
+    return json({ ok: true });
   }
 
   // POST /api/import/custom-field-defs  { catalogId, customFieldDefs, catalog?, reimport? }
@@ -672,7 +687,7 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
   //   Reclaim superseded poster blobs. Content addressing means a changed
   //   poster writes a NEW key and leaves the old object behind (it may be shared
   //   by identical artwork, so no write path may delete it) — this is where they
-  //   go. 409 and nothing deleted while a re-import is unfinished: its blobs look
+  //   go. 409 and nothing deleted while an import is unfinished: its blobs look
   //   unreferenced until its rows are in.
   //
   //   One R2 list page per request, cursor returned for the browser to loop:
@@ -691,7 +706,7 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
     // Read after the listing, right before the delete: a re-import may have begun
     // since, or since the previous page.
     const referenced = await db.referencedPosterKeys(env, cat.id);
-    if (!referenced) return err(409, "a re-import of this catalog is unfinished");
+    if (!referenced) return err(409, "an import of this catalog is unfinished");
     const stale = listed.objects
       .filter((o) => !referenced.has(o.key) && o.uploaded.getTime() < cutoff)
       .map((o) => o.key);

@@ -159,8 +159,9 @@ All routes except `/api/auth/*` require `Authorization: Bearer <access_token>`.
 | `POST /api/auth/refresh` | swap refresh cookie for a fresh access token |
 | `POST /api/auth/logout` | clear the refresh cookie |
 | `PUT /api/import/poster` (`x-poster-key`, raw body) | store one poster in R2 |
-| `POST /api/import/catalog` | create catalog + custom field defs |
+| `POST /api/import/catalog` | create catalog + custom field defs; with `unfinished: true` it is marked until `/api/import/finish` (SYNC.md) |
 | `POST /api/import/movies?catalogId=` | insert a chunk of movies + extras |
+| `POST /api/import/finish?catalogId=` | every film of a new import is in: clear its unfinished mark; 409 if a re-import took it over |
 | `POST /api/import/abort?catalogId=` | roll back a failed import: drop rows + sweep the R2 poster prefix |
 | `GET /api/catalogs` | list this tenant's catalogs |
 | `GET /api/catalog/:id/info` | catalog header + defs + movie count |
@@ -174,7 +175,7 @@ All routes except `/api/auth/*` require `Authorization: Bearer <access_token>`.
 | `DELETE /api/movies/:id` | delete movie (+ its R2 posters) |
 | `GET /api/import/existing-blobs` | which content-addressed keys R2 already holds (skip re-upload) |
 | `POST /api/catalog/:id/reimport-begin?rev=&cursor=` | replace a catalog's contents in place (paged R2 sweep), 409 if `content_rev` is no longer `rev`; returns the token its later writes carry (SYNC.md); reads `conflict` until the re-import finishes |
-| `POST /api/catalog/:id/gc-posters?cursor=` | reclaim unreferenced poster blobs, one R2 list page per request; 409 while a re-import is unfinished (`content_hash = ''`) |
+| `POST /api/catalog/:id/gc-posters?cursor=` | reclaim unreferenced poster blobs, one R2 list page per request; 409 while an import is unfinished (`content_hash = ''`) |
 | `POST /api/catalog/:id/source-ref` | adopt a cloud origin for a catalog that had none |
 | `POST /api/catalog/:id/sync-state` | record a push or re-import outcome (`synced_rev`, hash, fingerprint, size), 409 if a later sync or re-import overtook it |
 | `POST /api/catalogs/remote-state` | record a remote-check pass, no download |

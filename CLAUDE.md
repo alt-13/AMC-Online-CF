@@ -262,7 +262,8 @@ element unmounts.
 **11. Imports are chunked and idempotent-ish per catalog.** `importAmcFile`
 uploads posters first (PUT `/api/import/poster`), then POSTs the catalog +
 custom-field defs, then POSTs movies in chunks (default 200) to
-`/api/import/movies`. Keep chunk sizes small enough that a single request stays
+`/api/import/movies`, then `/api/import/finish`. Until that the new library is marked
+unfinished (`content_hash = ''`), like a re-import (SYNC.md). Keep chunk sizes small enough that a single request stays
 well under Worker limits. Every import, bulk add included, must register in
 `transfers` (`frontend/cloud.ts`), or closing the tab midway gives no warning.
 
@@ -331,7 +332,7 @@ provide. Consequences:
   be shared by identical artwork, so no write path may delete it. Reclaim happens
   only in `POST /api/catalog/:id/gc-posters`, which skips objects younger than 1 h
   (an import PUTs blobs before committing the rows referencing them) and refuses
-  while a re-import is unfinished; a re-import probes again once its films are in.
+  while an import is unfinished; a re-import probes again once its films are in.
   Known limit: a delete approved before `reimport-begin` can still land after that probe.
 - Legacy per-movie keys are never rewritten; both shapes coexist and `isBlobKey`
   decides the cache policy. `isBlobKey` rejects traversal via its explicit

@@ -502,8 +502,9 @@ async function downloadLocal(c: CatalogRow, allowIncomplete = false) {
       const res = await ask({
         title: "Films may be missing",
         message:
-          "A re-import has not finished. If it is still running, let it finish. If the cloud file still exists, or " +
-          "you can restore it from a backup, re-import it instead. Only if it is gone for good, export the " +
+          "An import has not finished. If it is still running, let it finish. If the .amc file still exists, or " +
+          `you can restore it from a backup, import it again instead${c.source_ref ? "" : " and delete this library"}. ` +
+          "Only if it is gone for good, export the " +
           `${e.films} film${e.films === 1 ? "" : "s"} still here. Never replace a complete file with that copy.`,
         confirmLabel: "Export incomplete copy",
         danger: true,

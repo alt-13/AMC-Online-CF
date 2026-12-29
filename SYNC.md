@@ -65,9 +65,10 @@ upload, and compares it with the stored baseline — the cached verdict may be
 hours old. Moved, or no baseline at all → record `differs` and throw
 `RemoteMovedError` (callers open the conflict dialog); a failed lookup fails the
 push; a missing file is re-created. `force` ("Push mine") skips this, but no push
-passes an unfinished re-import (`content_hash = ''`) or a library that was synced
-elsewhere during the build (`last_sync_at` moved): the bytes may be incomplete.
-A download (`exportAmcFile`) likewise refuses an unfinished re-import
+passes an unfinished import, new or repeated (`content_hash = ''`), or a library that
+was synced elsewhere during the build (`last_sync_at` moved): the bytes may be
+incomplete.
+A download (`exportAmcFile`) likewise refuses an unfinished import
 (`UnfinishedReimportError`), and a library whose `content_rev` moved while its pages
 were read. Only the first can be overridden, by the user in the libraries list
 (`allowIncomplete`), and only if any films are left: they may be the only copy. In that
@@ -106,6 +107,15 @@ Two overlapping re-imports: the newer wins. `reimport-begin` returns a token (th
 revision it moved past, kept in `synced_rev` until the re-import finishes), every
 later write of that re-import carries it, and the insert itself checks it: 409 and
 nothing written once a newer one began. A client without a token is not checked.
+
+A new import is marked unfinished too, from the request that creates the library
+until `POST /api/import/finish`, before `supersede` drops older copies. Its token is
+the constant -1 in `synced_rev`, so a re-import into the unfinished library ("Take
+remote") overtakes it, and the overtaken import must not roll the library back.
+Finishing leaves `content_hash` NULL and `synced_rev` 0, as if never marked. An
+interrupted one is recovered by importing the cloud file again, or, for an uploaded
+file, by deleting the library and importing again. A client that does not ask for the
+mark, or a Worker that returns no token, works as before, without it.
 
 ## Never merge rows by `number + title`
 
@@ -171,7 +181,7 @@ the per-user cloud config + remember-me.
 | `POST /api/catalogs/remote-state` | record a remote-check pass with no download. Fingerprint/size are stored only with `match`, and a `match` for a row without a baseline is ignored |
 | `POST /api/catalog/:id/reimport-begin?rev=&cursor=` | replace a catalog's contents in place: drop rows/defs, then page an R2 sweep (catalog row survives). With `rev` (optional, ignored with a `cursor`), 409 and nothing dropped unless `content_rev` still equals it. Bumps `content_rev`, clears the baseline and sets `differs`, so an unfinished re-import reads `conflict`. `content_hash = ''` marks it until a sync state is recorded; every push, "Push mine" included, is refused on it. Returns the token `reimport` for the writes that follow. The following `POST /api/import/custom-field-defs` also replaces the `.amc` header columns |
 | `POST /api/catalog/:id/supersede` | after a cloud re-pull, drop older catalogs sharing this `source_ref` |
-| `POST /api/catalog/:id/gc-posters?cursor=` | reclaim unreferenced poster blobs, one R2 list page per request; 409 while a re-import is unfinished (`content_hash = ''`) |
+| `POST /api/catalog/:id/gc-posters?cursor=` | reclaim unreferenced poster blobs, one R2 list page per request; 409 while an import is unfinished (`content_hash = ''`) |
 
 Every paging route returns `next` and the browser loops it (`browser/sweep.ts`
 `sweepAll`) — a Worker has ~10 ms of CPU, so no unbounded sweep may live server
