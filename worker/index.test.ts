@@ -6,7 +6,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "./index";
-import { createAccessToken, hashPassword } from "./auth";
+import { createAccessToken, createRefreshToken, hashPassword } from "./auth";
 import type { Env } from "./db";
 import { importAmcFile, type AuthedFetch } from "../browser/import";
 import { buildAmcFile, exportAmcFile, UnfinishedReimportError } from "../browser/export";
@@ -784,6 +784,121 @@ it.each(["{oops", "null", "1"])("answers 401 to a signed token whose payload is 
   const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(data)));
   token = `${data}.${b64(String.fromCharCode(...sig))}`;
   expect((await send("/api/catalogs")).status).toBe(401);
+});
+
+describe("login tokens", () => {
+  const now = () => Math.floor(Date.now() / 1000);
+
+  it("rejects an access token once its hour is over", async () => {
+    token = await createAccessToken("s3cret", T, now() - 3500);
+    expect((await send("/api/catalogs")).status).toBe(200);
+    token = await createAccessToken("s3cret", T, now() - 3700);
+    expect((await send("/api/catalogs")).status).toBe(401);
+  });
+
+  it("rejects a refresh token as access token, and the other way round", async () => {
+    const [access, refresh] = [token, await createRefreshToken("s3cret", T, now())];
+    token = refresh;
+    expect((await send("/api/catalogs")).status).toBe(401);
+    const renew = async (cookie: string) =>
+      (await send("/api/auth/refresh", { method: "POST" }, { cookie: `amc_refresh=${cookie}` })).status;
+    expect(await renew(refresh)).toBe(200);
+    expect(await renew(access)).toBe(401);
+  });
+});
+
+describe("a second account (rule 8)", () => {
+  const REF = "drive:f:x.amc";
+  let id: string;
+  let movieId: string;
+  let legacy: string;
+  let ownerToken: string;
+  let otherToken: string;
+
+  beforeEach(async () => {
+    const extra = {
+      checked: false, tag: "", title: "x", category: "", url: "", description: "",
+      comments: "", createdBy: "", picture: pic(2),
+    };
+    id = await importBytes(amc(library([film(1, "A", { picture: pic(1), extras: [extra] })])), { sourceRef: REF });
+    movieId = (await movies(id))[0].id;
+    legacy = `${T}/${id}/old.jpg`;
+    store.set(legacy, new Uint8Array([3]));
+    uploaded = new Date(0); // old enough for gc-posters
+    sql.exec("INSERT INTO users VALUES ('other','b','b','x',0)");
+    ownerToken = token;
+    otherToken = await createAccessToken("s3cret", "other", Math.floor(Date.now() / 1000));
+  });
+
+  /** Everything stored, to show that a request changed nothing. */
+  const stored = () => JSON.stringify([
+    ...["catalogs", "custom_field_defs", "movies", "movie_extras"].map((t) => sql.prepare(`SELECT * FROM ${t}`).all()),
+    [...store.keys()],
+  ]);
+
+  const SYNC = { synced_rev: 1, content_hash: "h", remote_fingerprint: "f", remote_size: 1 };
+  // $C, $M and $P stand for the first account's library, film and poster.
+  it.each<[string, string, number, unknown?]>([
+    ["GET", "/api/catalog/$C/info", 404],
+    ["GET", "/api/catalog/$C/movies", 404],
+    ["POST", "/api/catalog/$C/movies", 404, { original_title: "x" }],
+    ["GET", "/api/catalog/$C/export?part=meta", 404],
+    ["GET", "/api/catalog/$C/export?part=movies", 404],
+    ["GET", "/api/catalog/$C/export?part=extras", 404],
+    ["DELETE", "/api/catalog/$C", 404],
+    ["DELETE", "/api/catalog/$C?cursor=!", 200], // sweeps the caller's own prefix only
+    ["POST", "/api/catalog/$C/supersede", 404],
+    ["POST", "/api/catalog/$C/reimport-begin", 404],
+    ["POST", "/api/catalog/$C/reimport-begin?cursor=!", 404],
+    ["POST", "/api/catalog/$C/gc-posters", 404],
+    ["POST", "/api/catalog/$C/source-ref", 404, { source_ref: "drive:f:y.amc" }],
+    ["POST", "/api/catalog/$C/sync-state", 404, SYNC],
+    ["GET", "/api/movies/$M", 404],
+    ["PUT", "/api/movies/$M", 404, { original_title: "x", extras: [] }],
+    ["DELETE", "/api/movies/$M", 404],
+    ["GET", "/api/poster?key=$P", 403],
+    ["DELETE", "/api/poster?key=$P", 403],
+    ["GET", "/api/import/existing-blobs?catalogId=$C", 404],
+    ["POST", "/api/import/movies?catalogId=$C", 404, { movies: [], extras: [] }],
+    ["POST", "/api/import/custom-field-defs", 404, { catalogId: "$C", customFieldDefs: [] }],
+    ["POST", "/api/import/finish?catalogId=$C", 404],
+    ["POST", "/api/import/abort?catalogId=$C", 200], // sweeps the caller's own prefix only
+    ["POST", "/api/catalogs/remote-state", 200, { states: [{ id: "$C", state: "differs" }] }],
+  ])("%s %s reaches nothing of the first one's", async (method, path, status, body) => {
+    const fill = (s: string) => s.replace("$C", id).replace("$M", movieId).replace("$P", legacy);
+    const request = () => send(fill(path), { method, body: body ? fill(JSON.stringify(body)) : undefined });
+    const before = stored();
+    token = otherToken;
+    expect((await request()).status).toBe(status);
+    expect(stored()).toBe(before);
+    // The same request does reach it for its owner, so the refusal is about the account.
+    token = ownerToken;
+    expect([403, 404]).not.toContain((await request()).status);
+  });
+
+  it("cannot upload a poster or create a library as the first one, nor list its libraries", async () => {
+    const before = stored();
+    token = otherToken;
+    expect(await api("/api/catalogs")).toEqual([]);
+    expect((await send("/api/import/poster", { method: "PUT", body: "x" }, { "x-poster-key": `${T}/a.jpg` })).status).toBe(400);
+    expect((await send("/api/import/catalog", {
+      method: "POST", body: JSON.stringify({ catalog: { tenant_id: T, id: "new" } }),
+    })).status).toBe(403);
+    expect(stored()).toBe(before);
+  });
+
+  it("cannot reach it through its own library either", async () => {
+    token = otherToken;
+    // Same cloud file: only the caller's own older copies are superseded.
+    const own = await importBytes(amc(library([film(1, "B")])), { tenantId: "other", sourceRef: REF });
+    const added = await api(`/api/catalog/${own}/movies`, "POST", { catalog_id: id });
+    await api(`/api/movies/${added.id}`, "PUT", { catalog_id: id, id: movieId, poster_key: legacy });
+    expect(await movies(own)).toHaveLength(2);
+    await api(`/api/movies/${added.id}`, "DELETE");
+    expect(store.has(legacy)).toBe(true);
+    token = ownerToken;
+    expect((await movies(id)).map((m: { id: string }) => m.id)).toEqual([movieId]);
+  });
 });
 
 describe("login rate limit", () => {
