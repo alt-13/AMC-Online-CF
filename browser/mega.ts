@@ -18,6 +18,7 @@
 import { Storage, File as MegaFile } from "megajs";
 import { computeFingerprint } from "./mega-fingerprint";
 import { isAmcName, splitAmcPath } from "./cloudpath";
+import { byteCollector } from "./cloudstream";
 
 export interface MegaDownload {
   name: string;
@@ -332,39 +333,15 @@ export async function downloadFromMega(
   const file = typeof fileOrLink === "string" ? MegaFile.fromURL(fileOrLink) : fileOrLink;
   if (typeof fileOrLink === "string") await file.loadAttributes();
 
-  const total = file.size ?? 0;
   const stream = file.download(TRANSFER_OPTS) as unknown as DownloadStream;
 
-  // Preallocate to the known size and clamp writes, so peak memory is 1× the file
-  // (matters on a phone) and a size mismatch can never overflow the buffer.
-  const buf = total > 0 ? new Uint8Array(total) : null;
-  const chunks: Uint8Array[] = [];
-  let loaded = 0;
-
+  const out = byteCollector(file.size ?? 0, onProgress);
   await new Promise<void>((resolve, reject) => {
-    stream.on("data", (chunk) => {
-      if (buf) {
-        const c = loaded + chunk.length > total ? chunk.subarray(0, total - loaded) : chunk;
-        buf.set(c, loaded);
-        loaded += c.length;
-      } else {
-        chunks.push(chunk);
-        loaded += chunk.length;
-      }
-      onProgress?.(loaded, total || loaded);
-    });
+    stream.on("data", (chunk) => out.add(chunk));
     stream.on("end", () => resolve());
     stream.on("error", (e) => reject(e instanceof Error ? e : new Error(String(e))));
   });
 
-  let bytes: Uint8Array;
-  if (buf) {
-    bytes = loaded === total ? buf : buf.subarray(0, loaded);
-  } else {
-    bytes = new Uint8Array(loaded);
-    let off = 0;
-    for (const c of chunks) { bytes.set(c, off); off += c.length; }
-  }
-  return { name: file.name ?? "", bytes, mtimeSec: file.timestamp };
+  return { name: file.name ?? "", bytes: out.bytes(), mtimeSec: file.timestamp };
 }
 

@@ -90,6 +90,7 @@ export:   browser: GET bundle(D1) → fetch posters(R2) → rowsToCatalog → se
 │   ├── sweep.ts        ← sweepAll: client loop that drives the Worker's bounded R2 sweeps
 │   ├── servererror.ts  ← serverError: a failed request's `{ error }` text, else the caller's fallback
 │   ├── cloudpath.ts    ← the provider-neutral `.amc` path grammar (splitAmcPath/isAmcName)
+│   ├── cloudstream.ts  ← the one progress-reporting download buffer every connector shares
 │   ├── mega.ts         ← megajs login + fingerprinted up/download + folder resolution
 │   └── mega-fingerprint.ts ← client-side Mega fingerprint (MEGAsync rejects files without it)
 ├── frontend/
@@ -104,7 +105,6 @@ export:   browser: GET bundle(D1) → fetch posters(R2) → rowsToCatalog → se
 │   ├── connector-onedrive.ts ← OneDrive behind the seam (Graph REST + PKCE popup, no MSAL)
 │   ├── connector-dropbox.ts ← Dropbox behind the seam (REST + PKCE popup, path-addressed, no SDK)
 │   ├── oauthpkce.ts       ← the OAuth code+PKCE popup + silent refresh-token renewal + the retry after a 401 (`authedFetch`) all three REST connectors share
-│   ├── cloudstream.ts     ← the one progress-reporting download-stream loop both REST connectors share
 │   ├── cloud.ts        ← bridge: connector ↔ import/export; per-user cloud config + remember-me. PROVIDER-FREE
 │   ├── cloudref.ts     ← catalog ↔ remote-file reference bookkeeping (source_ref/locator parsing)
 │   ├── syncstatus.ts   ← deriveStatus: the ONE pure sync-status derivation (see SYNC.md)

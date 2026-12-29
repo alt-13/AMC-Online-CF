@@ -361,8 +361,8 @@ from the other REST connectors, both because Dropbox is **path-addressed**:
 Tests: `connector-dropbox.test.ts` (session chunking + overwrite commit, ASCII-escaped
 `Dropbox-API-Arg`, 409-vs-5xx, root-level paths, pagination).
 
-`frontend/cloudstream.ts` holds the one download-stream loop the REST connectors
-use (preallocate to the known size, clamp writes, report progress);
+`browser/cloudstream.ts` holds the one download buffer every connector, Mega
+included, uses (preallocate to the known size, clamp writes, report progress);
 `frontend/oauthpkce.ts` holds the one OAuth flow and the one
 retry after a 401 (`authedFetch`) all three REST connectors use.
 

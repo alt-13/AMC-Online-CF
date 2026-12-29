@@ -25,7 +25,7 @@
 
 import { isAmcName, splitAmcPath } from "../browser/cloudpath";
 import { authedFetch, oauthConnect, type OAuthSession, type PkceOptions } from "./oauthpkce";
-import { streamToBytes } from "./cloudstream";
+import { streamToBytes } from "../browser/cloudstream";
 import { formatSourceRef, splitLocator } from "./cloudref";
 import type {
   ByteProgress,
