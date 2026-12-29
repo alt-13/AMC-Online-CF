@@ -302,6 +302,29 @@ describe("MovieDetail", () => {
     expect(row.original_title).toBe("first");
   });
 
+  it("undoes an edit whose save was stored but reported as failed", async () => {
+    const { row, ...api } = server();
+    const { s, cf } = await setup(api);
+    const loaded = structuredClone(row);
+    cf.updateMovie.mockImplementationOnce(async (_id: string, p: object) => {
+      Object.assign(row, structuredClone(p));
+      throw new Error("Failed to fetch");
+    });
+    s.form.original_title = "wrong";
+    s.custom.A = "wrong";
+    s.extras[0].title = "wrong";
+    expect(await s.save()).toBe(false);
+    s.form.original_title = loaded.original_title;
+    s.custom.A = "1";
+    s.extras[0].title = "t";
+    expect(await s.save()).toBe(true);
+    expect(row).toEqual(loaded);
+    // Confirmed now, so the next save is back to edits only.
+    s.form.year = 2005;
+    await s.save();
+    expect(cf.updateMovie.mock.calls[2][1]).toEqual({ year: 2005 });
+  });
+
   it("sends the watched flag along with an edited watch date", async () => {
     const { row, ...api } = server({ checked: 1, date_watched: 100 });
     const { s } = await setup(api);

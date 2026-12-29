@@ -734,6 +734,7 @@ async function load() {
     hydrating.value = true; // a late poster sync may have reset it meanwhile
     Object.assign(form, m);
     loadedRow = { ...m };
+    unconfirmed = {};
     for (const k of Object.keys(custom)) delete custom[k];
     Object.assign(custom, parseCustom(m));
     for (const d of props.defs) if (!(d.tag in custom)) custom[d.tag] = "";
@@ -890,6 +891,8 @@ function setRating(k: string, v: string) {
 // the duplicate check ignores a field that doesn't. Refreshed on load and on save.
 type Film = MovieRow & { extras: Extra[] };
 let loadedRow: Partial<Film> = {};
+// What a failed save sent. The server may have stored it, so the next save sends these again, even if undone.
+let unconfirmed: Partial<Film> = {};
 const dupeFieldLabel = computed(() =>
   fieldLabel(props.settings.duplicate_field, props.defs).toLowerCase(),
 );
@@ -919,15 +922,16 @@ function answerDupe(ok: boolean) {
 function editState(): Partial<Film> {
   const { poster_key: _key, pic_path: _path, custom_values: _custom, extras: _extras, ...fields } = form as Film;
   const patch: Partial<Film> = Object.fromEntries(
-    Object.entries(fields).filter(([k, v]) => v !== loadedRow[k as keyof Film]),
+    Object.entries(fields).filter(([k, v]) => k in unconfirmed || v !== loadedRow[k as keyof Film]),
   );
   // A date edit sets both (rule 13), so another device can't split the pair.
   if ("date_watched" in patch && !props.settings.checked_separate) patch.checked = form.checked;
   const stored = parseCustom(loadedRow as MovieRow);
-  const edited = Object.entries(custom).filter(([tag, v]) => v !== (stored[tag] ?? ""));
+  const resend = parseCustom(unconfirmed as MovieRow);
+  const edited = Object.entries(custom).filter(([tag, v]) => tag in resend || v !== (stored[tag] ?? ""));
   if (edited.length) patch.custom_values = JSON.stringify(Object.fromEntries(edited));
   // shortcut: extras are sent as one list, so the last device to edit them wins; merge by id if that loses edits.
-  if (JSON.stringify(extras.value) !== JSON.stringify(loadedRow.extras ?? [])) {
+  if (unconfirmed.extras || JSON.stringify(extras.value) !== JSON.stringify(loadedRow.extras ?? [])) {
     patch.extras = extras.value.map((e) => ({ ...e }));
   }
   return patch;
@@ -936,6 +940,7 @@ function editState(): Partial<Film> {
 async function save(): Promise<boolean> {
   const id = form.id;
   const patch = editState();
+  const edits = { ...patch };
   const before = { form: { ...form } as Record<string, unknown>, custom: { ...custom }, extras: JSON.stringify(extras.value) };
   // Ask before the write, not after — cancelling leaves the form dirty and open.
   if (!(await allowDuplicate())) return false;
@@ -970,6 +975,7 @@ async function save(): Promise<boolean> {
       if (custom[tag] === before.custom[tag]) custom[tag] = savedCustom[tag] ?? "";
     }
     loadedRow = { ...loadedRow, ...movieOnly, extras: savedExtras };
+    unconfirmed = {};
     if (JSON.stringify(extras.value) === before.extras) {
       extras.value = (savedExtras ?? []).map((e) => ({ ...e }));
       openSet.clear();
@@ -981,7 +987,10 @@ async function save(): Promise<boolean> {
     hydrating.value = false;
     return !typed;
   } catch (e) {
-    if (form.id === id) error.value = e instanceof Error ? e.message : String(e);
+    if (form.id === id) {
+      error.value = e instanceof Error ? e.message : String(e);
+      unconfirmed = edits;
+    }
     return false;
   } finally {
     saving.value = false;
