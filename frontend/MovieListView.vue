@@ -598,7 +598,7 @@ async function pickScope(value: string) {
   // Persist like the self-hosted control; searching still works in-memory if it fails.
   try {
     // A save replaces everything, so start from what is stored now: another device may have changed it.
-    const stored = (await settingsApi.get()) as AppSettings;
+    const stored = await settingsApi.get();
     onSettings({ ...stored, search_field: settings.value.search_field }); // the newest pick
     await settingsApi.save(settings.value);
   } catch {
@@ -729,7 +729,7 @@ async function load() {
     ]);
     // Already set when the user saved settings before this response arrived.
     if (!settingsLoaded.value) {
-      if (s) onSettings(s as AppSettings);
+      if (s) onSettings(s);
       else error.value = SETTINGS_NOT_LOADED;
     }
     if (dGen === defsGen) defs.value = info.custom_field_defs;

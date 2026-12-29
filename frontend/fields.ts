@@ -91,15 +91,6 @@ export const FIELD_LABELS: Record<string, string> = Object.fromEntries(
   STATIC_SECTIONS.flatMap((s) => s.fields.map((f) => [f.key, f.label] as const)),
 );
 
-/** Which columns are plain single-line text, big text, integer, or date. Any
- *  key not listed falls back to a single-line text input. */
-export const MULTILINE = new Set(["description", "comments", "actors"]);
-export const INTEGER_FIELDS = new Set([
-  "year", "length", "disks", "video_bitrate", "audio_bitrate",
-]);
-export const DATE_FIELDS = new Set(["date", "date_watched"]);
-export const BOOL_FIELDS = new Set(["checked"]);
-
 // Sentinel: AMC uses -1 for "unset" numeric fields; show those as blank.
 export const SENTINEL = -1;
 

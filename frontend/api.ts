@@ -8,7 +8,7 @@ import type { CatalogRow, CustomFieldDefRow, MovieRow } from "../amc/mapping";
 import { sha256Hex, blobKey, isBlobKey } from "../amc/posterkey";
 import { sweepAll } from "../browser/sweep";
 import { serverError } from "../browser/servererror";
-import { dateToDelphi } from "./fields";
+import { dateToDelphi, type AppSettings } from "./fields";
 
 export type { CatalogRow, CustomFieldDefRow, MovieRow };
 export { importAmcFile } from "../browser/import";
@@ -520,12 +520,7 @@ export const extinfo = {
     ),
 };
 
-// --- app settings (field visibility + search field) ------------------------
-
-export interface AppSettings {
-  field_visibility: { desktop: Record<string, boolean>; mobile: Record<string, boolean> };
-  search_field: string;
-}
+// --- app settings ----------------------------------------------------------
 
 export const settings = {
   get: () => jget<AppSettings>("/api/settings"),
