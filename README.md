@@ -126,8 +126,7 @@ npx wrangler d1 create amc                    # put its id in wrangler.jsonc (re
 npx wrangler r2 bucket create amc-posters
 npx wrangler d1 execute amc --remote --file=schema.sql
 npx wrangler secret put AUTH_SECRET           # required (JWT/PBKDF2 signing secret)
-npm run build                                 # → ./dist (served via the assets binding)
-npm run deploy                                # applies migrations + wrangler deploy
+npm run deploy                                # vite build → ./dist, migrations, wrangler deploy
 ```
 
 ### Connecting Google Drive
@@ -244,11 +243,13 @@ Workers → Import a repository**) and set:
 | **Deploy command** | `npm run deploy` |
 | **Root directory** | `/` (repo root) |
 
-- `npm run build` runs `vite build` → `./dist` (served via the `assets` binding).
-- `npm run deploy` runs `wrangler d1 migrations apply amc --remote && wrangler
-  deploy`, so **pending D1 migrations are applied on every deploy** and the schema
-  stays current. (Use `npx wrangler deploy` instead if you prefer to apply
+- `npm run deploy` runs `vite build` → `./dist` (served via the `assets` binding),
+  then `wrangler d1 migrations apply amc --remote`, then `wrangler deploy`, so
+  **pending D1 migrations are applied on every deploy** and a failed build stops
+  before them. (Use `npx wrangler deploy` instead if you prefer to apply
   migrations by hand.)
+- The build command is only needed for that `npx wrangler deploy` variant and for
+  preview builds, which don't run the deploy command; otherwise it can be empty.
 
 **One-time prerequisites** — Workers Builds deploys the code but does **not**
 provision infrastructure, so before the first push-deploy:

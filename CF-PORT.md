@@ -241,8 +241,7 @@ npx wrangler d1 create amc                  # put its id in wrangler.jsonc (repl
 npx wrangler r2 bucket create amc-posters
 npx wrangler d1 execute amc --remote --file=schema.sql
 npx wrangler secret put AUTH_SECRET          # JWT/PBKDF2 signing secret (required)
-npm run build                                # vite -> ./dist (the assets binding)
-npx wrangler deploy
+npm run deploy                               # vite build -> ./dist, D1 migrations, wrangler deploy
 ```
 
 `AUTH_SECRET` (and optional `ENCRYPTION_SECRET`) are the only true secrets

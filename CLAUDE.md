@@ -443,7 +443,7 @@ Round-trip check (the important one): parse a fixture through the TS port and
 diff bytes. Both parser-only and full D1/R2-path round-trips must produce
 byte-identical output — see `amc/parser.test.ts` and `amc/transcode.test.ts`.
 
-Deploy: see [`CF-PORT.md`](CF-PORT.md) / [`README.md`](README.md).
+Deploy: `npm run deploy` (builds, applies remote D1 migrations, deploys); see [`CF-PORT.md`](CF-PORT.md) / [`README.md`](README.md).
 
 ---
 
