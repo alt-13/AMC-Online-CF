@@ -6,6 +6,7 @@
 // a few list pages and hand back a cursor. This is the loop that drives them.
 
 import type { AuthedFetch } from "./import";
+import { serverError } from "./servererror";
 
 /** Hard cap on continuation requests, so a server that keeps returning a cursor
  *  can never spin here forever. Each call clears up to ~4000 objects, so this
@@ -32,7 +33,7 @@ export async function sweepAll<T extends { next?: string | null }>(
     const qs = cursor ? `${sep}cursor=${encodeURIComponent(cursor)}` : "";
     const res = await send(`${path}${qs}`, { method });
     if (!res.ok) {
-      throw Object.assign(new Error(`${method} ${path} -> ${res.status}`), { status: res.status });
+      throw Object.assign(await serverError(res, `${method} ${path} -> ${res.status}`), { status: res.status });
     }
     // 204 is what these routes returned before they were paged; treat it as
     // "done, nothing more to sweep" so an older Worker still works.

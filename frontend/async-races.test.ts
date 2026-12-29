@@ -966,7 +966,8 @@ describe("ConflictDialog", () => {
   });
 
   describe("in the libraries list, exporting an unfinished re-import", () => {
-    async function setup(download: (id: string, name: string, o: { allowIncomplete?: boolean }) => Promise<void>) {
+    type Options = { allowIncomplete?: boolean; onMissingPosters?: (n: number) => void };
+    async function setup(download: (id: string, name: string, o: Options) => Promise<void>) {
       const downloadAmcFile = vi.fn(download);
       const comp = await loadSfc("./CatalogsView.vue", {
         vue: Vue, "./api": { cf: { listCatalogs: async () => [halfDone] }, downloadAmcFile, UnfinishedReimportError, session: () => ({}) },
@@ -979,7 +980,7 @@ describe("ConflictDialog", () => {
       await settle();
       return { s, downloadAmcFile, exporting };
     }
-    const refuse = async (_id: string, _name: string, o: { allowIncomplete?: boolean }) => {
+    const refuse = async (_id: string, _name: string, o: Options) => {
       if (!o.allowIncomplete) throw new UnfinishedReimportError(2);
     };
 
@@ -1001,6 +1002,16 @@ describe("ConflictDialog", () => {
       expect(downloadAmcFile.mock.calls[1]).toMatchObject(["c", "INCOMPLETE - Films.amc", { allowIncomplete: true }]);
       expect(s.error).toBe("");
       expect(s.busyId).toBe(null);
+    });
+
+    it.each([[1, "1 poster "], [2, "2 posters "]])("tells how many posters the copy lacks: %i", async (n, text) => {
+      const { s, exporting } = await setup(async (id, name, o) => {
+        await refuse(id, name, o);
+        o.onMissingPosters?.(n);
+      });
+      s.settleDialog("confirm");
+      await exporting;
+      expect(s.error).toContain(`without ${text}`);
     });
 
     it("offers nothing when no films are left, and says so", async () => {

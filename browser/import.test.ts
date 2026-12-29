@@ -90,6 +90,17 @@ describe("importAmcFile", () => {
     await expect(importAmcFile(amcBlob(), { tenantId: "t1", fetcher })).rejects.toThrow(new Error(message));
   });
 
+  it.each([
+    ["/api/import/catalog", 403, "tenant mismatch", /^tenant mismatch$/],
+    ["/api/import/poster", 400, "bad or missing x-poster-key", /^bad or missing x-poster-key for t1\/.+\.jpg$/],
+    ["/api/import/poster", 500, "internal error", /^poster upload failed \(500\) \(internal error\) for t1\/.+\.jpg$/],
+  ])("passes on the server's reason when %s answers %i %s", async (failing, status, error, message) => {
+    const fetcher: AuthedFetch = async (path) =>
+      path === failing ? Response.json({ error }, { status }) : Response.json({});
+    await expect(importAmcFile(amcBlob([movie("A", new Uint8Array([1]))]), { tenantId: "t1", fetcher }))
+      .rejects.toThrow(message);
+  });
+
   it("aborts a failure that happens before the catalog row exists", async () => {
     const { calls, fetcher } = stub("/api/import/catalog");
     await expect(importAmcFile(amcBlob(), { tenantId: "t1", fetcher })).rejects.toThrow(/catalog create/);

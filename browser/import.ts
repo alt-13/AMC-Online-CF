@@ -120,7 +120,10 @@ async function uploadPosters(
         { method: "PUT", body: job.data as BodyInit },
         { "x-poster-key": job.key, "content-type": "application/octet-stream" },
       );
-      if (!res.ok) throw new Error(`poster upload failed (${res.status}) for ${job.key}`);
+      if (!res.ok) {
+        const { message } = await serverError(res, `poster upload failed (${res.status})`);
+        throw new Error(`${message} for ${job.key}`);
+      }
     }),
     POSTER_CONCURRENCY,
     (done, total) => onProgress?.(done, total, "posters"),
@@ -256,7 +259,7 @@ export async function importAmcFile(file: Blob, opts: ImportOptions): Promise<st
         },
         { "content-type": "application/json" },
       );
-      if (!created.ok) throw new Error(`catalog create failed (${created.status})`);
+      if (!created.ok) throw await serverError(created, `catalog create failed (${created.status})`);
     }
 
     // 2. Insert movies in chunks, carrying each chunk's extras alongside.

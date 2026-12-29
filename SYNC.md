@@ -70,8 +70,10 @@ elsewhere during the build (`last_sync_at` moved): the bytes may be incomplete.
 A download (`exportAmcFile`) likewise refuses an unfinished re-import
 (`UnfinishedReimportError`), and a library whose `content_rev` moved while its pages
 were read. Only the first can be overridden, by the user in the libraries list
-(`allowIncomplete`), and only if any films are left: they may be the only copy. That
-file is named "INCOMPLETE - …", and the marker stays, so pushes stay refused.
+(`allowIncomplete`), and only if any films are left: they may be the only copy. In that
+mode alone, a poster the server no longer has (404) is left out and counted for the user
+instead of failing the export. The file is named "INCOMPLETE - …", and the marker
+stays, so pushes stay refused.
 Known limit: a push writes replacements for letters the file's codepage lacks
 (CLAUDE.md rule 5) and still counts as synced, so taking the cloud file back later
 loses the originals. The re-import, conflict and Cloud sync import dialogs say so.

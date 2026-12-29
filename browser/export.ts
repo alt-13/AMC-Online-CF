@@ -9,6 +9,7 @@ import { isInexactCp, type TextEncoding } from "../amc/codepages";
 import { runPool } from "./pool";
 import { runJob } from "./amcworker";
 import { isBlobKey } from "../amc/posterkey";
+import { serverError } from "./servererror";
 
 /** Which half of an export is running. "building" has no count to report — the
  *  rebuild+serialise pass is one opaque chunk of Worker CPU — so it is reported
@@ -40,8 +41,11 @@ export interface ExportOptions {
    *  codepage lacks, with their titles. False rejects with an AbortError. Without
    *  it they are replaced unasked. */
   confirmInexact?: (titles: string[]) => Promise<boolean>;
-  /** Download only: the user chose to export a library whose re-import is unfinished. */
+  /** Download only: the user chose to export a library whose re-import is unfinished.
+   *  Posters the server no longer has are then left out instead of failing it. */
   allowIncomplete?: boolean;
+  /** Called with how many pictures `allowIncomplete` left out, if any. */
+  onMissingPosters?: (count: number) => void;
 }
 
 /** Thrown when a download is refused because a re-import is unfinished. The caller
@@ -109,7 +113,7 @@ async function buildInternal(
 
   const jget = async <T>(qs: string): Promise<T> => {
     const res = await send(`${base}?${qs}`);
-    if (!res.ok) throw new Error(`export bundle fetch failed (${res.status})`);
+    if (!res.ok) throw await serverError(res, `export bundle fetch failed (${res.status})`);
     return (await res.json()) as T;
   };
 
@@ -170,7 +174,8 @@ async function buildInternal(
 
   const posterCache = new Map<string, Uint8Array>();
 
-  const fetchPoster = async (key: string): Promise<Uint8Array> => {
+  /** Null: the poster is gone, and the user agreed to an incomplete copy. */
+  const fetchPoster = async (key: string): Promise<Uint8Array | null> => {
     // Same rule as api.ts posterObjectUrl: a LEGACY key is overwritten in place
     // and revalidates, and a 304 can hand back an empty body — which here would
     // write a 0-byte poster into the .amc. A blob key is immutable, so it may
@@ -179,7 +184,11 @@ async function buildInternal(
       `/api/poster?key=${encodeURIComponent(key)}`,
       isBlobKey(key) ? {} : { cache: "no-store" },
     );
-    if (!r.ok) throw new Error(`poster fetch failed (${r.status}) for ${key}`);
+    if (r.status === 404 && wholeOnly && opts.allowIncomplete) return null;
+    if (!r.ok) {
+      const { message } = await serverError(r, `poster fetch failed (${r.status})`);
+      throw new Error(`${message} for ${key}`);
+    }
     return new Uint8Array(await r.arrayBuffer());
   };
 
@@ -192,10 +201,19 @@ async function buildInternal(
   const keys = [...posterKeys];
   if (keys.length) opts.onProgress?.(0, keys.length, "posters");
   await runPool(
-    keys.map((key) => async () => { posterCache.set(key, await fetchPoster(key)); }),
+    keys.map((key) => async () => {
+      const bytes = await fetchPoster(key);
+      if (bytes) posterCache.set(key, bytes);
+    }),
     PREFETCH_CONCURRENCY,
     (done, total) => opts.onProgress?.(done, total, "posters"),
   );
+
+  // Without its bytes, a `pic_path` would claim a picture that is not there (rule 4).
+  const missing = [...bundle.movies, ...bundle.extras]
+    .filter((row) => row.poster_key && !posterCache.has(row.poster_key));
+  for (const row of missing) Object.assign(row, { poster_key: null, pic_path: "" });
+  if (missing.length) opts.onMissingPosters?.(missing.length);
 
   // Posters are in; everything after this is one long synchronous pass with no
   // countable unit of work, so say so instead of leaving the last poster count
@@ -208,7 +226,7 @@ async function buildInternal(
   // unchanged — but this side loses them, which is fine, nothing below reads
   // the cache again.
   //
-  // The prefetch above filled the cache with every key the rows reference, so
+  // The prefetch above filled the cache with every key the rows still reference, so
   // the job's poster lookup is a map read; a miss is unreachable by
   // construction and the job throws rather than silently dropping artwork.
   //

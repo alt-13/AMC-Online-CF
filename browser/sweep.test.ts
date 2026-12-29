@@ -64,4 +64,10 @@ describe("sweepAll", () => {
     const fetcher: AuthedFetch = async () => new Response("nope", { status: 500 });
     await expect(sweepAll(fetcher, "/api/catalog/c1", "DELETE")).rejects.toThrow("500");
   });
+
+  it("passes on the server's reason, with the status callers match on", async () => {
+    const error = "the catalog was edited meanwhile";
+    const fetcher: AuthedFetch = async () => Response.json({ error }, { status: 409 });
+    await expect(sweepAll(fetcher, "/api/catalog/c1/reimport-begin")).rejects.toMatchObject({ message: error, status: 409 });
+  });
 });

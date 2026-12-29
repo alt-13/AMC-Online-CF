@@ -194,6 +194,15 @@ describe("exportAmcFile poster prefetch", () => {
     await expect(exportAmcFile("cat-1", { tenantId: T, fetcher })).rejects.toThrow(/poster fetch failed/);
   });
 
+  it("passes on the server's reason, naming the poster", async () => {
+    const refuse = (failing: string, status: number, error: string): AuthedFetch => async (path) =>
+      path.includes(failing) ? Response.json({ error }, { status }) : stub().fetcher(path);
+    const run = (fetcher: AuthedFetch) => exportAmcFile("cat-1", { tenantId: T, fetcher });
+    await expect(run(refuse("/export", 404, "catalog not found"))).rejects.toThrow(/^catalog not found$/);
+    await expect(run(refuse(encodeURIComponent(KEY_B), 404, "poster not found")))
+      .rejects.toThrow(new Error(`poster not found for ${KEY_B}`));
+  });
+
   it("fetches posters concurrently, not one after another", async () => {
     let live = 0;
     let peak = 0;
@@ -220,6 +229,55 @@ describe("exportAmcFile poster prefetch", () => {
     await exportAmcFile("cat-1", { tenantId: T, fetcher });
     // Serial fetching would never exceed 1 in flight.
     expect(peak).toBeGreaterThan(1);
+  });
+});
+
+describe("a poster missing from an incomplete copy", () => {
+  // KEY_A (two films) and KEY_C (an extra) fail; KEY_B is fine.
+  const bundle = { ...BUNDLE, extras: [extraRow("x1", "m3", 0, KEY_C)] } as unknown as typeof BUNDLE;
+  const failing = (status: number): AuthedFetch => async (path) => {
+    if (path.includes("/export")) return exportResponse(bundle, path);
+    return path.includes(encodeURIComponent(KEY_B))
+      ? new Response(new Uint8Array([0xbb]))
+      : Response.json({ error: "poster not found" }, { status });
+  };
+
+  it("is left out with no trace of a picture, and counted", async () => {
+    const onMissingPosters = vi.fn();
+    const blob = await exportAmcFile("cat-1", { tenantId: T, fetcher: failing(404), allowIncomplete: true, onMissingPosters });
+    const { movies } = parseCatalog(new Uint8Array(await blob.arrayBuffer()));
+    const none = { picPath: "", picData: new Uint8Array(0) };
+    expect(movies.map((m) => [m.originalTitle, m.picture])).toEqual([
+      ["Stalker", none], ["Solaris", none],
+      ["Mirror", { picPath: ".jpg", picData: new Uint8Array([0xbb]) }],
+      ["No Poster", none],
+    ]);
+    expect(movies[2].extras.map((e) => [e.title, e.picture])).toEqual([["Behind the scenes", none]]);
+    expect(onMissingPosters.mock.calls).toEqual([[3]]);
+  });
+
+  it("reports nothing when every poster is there", async () => {
+    const onMissingPosters = vi.fn();
+    await exportAmcFile("cat-1", { tenantId: T, fetcher: stub().fetcher, allowIncomplete: true, onMissingPosters });
+    expect(onMissingPosters).not.toHaveBeenCalled();
+  });
+
+  it.each([401, 500])("still aborts on a %i", async (status) => {
+    await expect(exportAmcFile("cat-1", { tenantId: T, fetcher: failing(status), allowIncomplete: true })).rejects.toThrow(/poster/);
+  });
+
+  it("still aborts when the network fails", async () => {
+    const fetcher: AuthedFetch = async (path, init) => {
+      if (path.startsWith("/api/poster")) throw new TypeError("Failed to fetch");
+      return failing(404)(path, init);
+    };
+    await expect(exportAmcFile("cat-1", { tenantId: T, fetcher, allowIncomplete: true })).rejects.toThrow("Failed to fetch");
+  });
+
+  it("still aborts a normal download and any push", async () => {
+    const opts = { tenantId: T, fetcher: failing(404) };
+    await expect(exportAmcFile("cat-1", opts)).rejects.toThrow(/poster not found/);
+    await expect(buildAmcFile("cat-1", { ...opts, allowIncomplete: true })).rejects.toThrow(/poster not found/);
   });
 });
 

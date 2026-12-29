@@ -483,13 +483,19 @@ async function downloadLocal(c: CatalogRow, allowIncomplete = false) {
   busyKind.value = "export";
   busyLabel.value = "Building…";
   error.value = "";
+  let missing = 0;
   try {
     await downloadAmcFile(c.id, (allowIncomplete ? "INCOMPLETE - " : "") + (c.name || "catalog"), {
       ...session(),
       onProgress: setBusy,
       confirmInexact: (titles) => confirmInexact(c, titles),
       allowIncomplete,
+      onMissingPosters: (n) => { missing = n; },
     });
+    if (missing) {
+      error.value =
+        `The incomplete copy was exported without ${missing} poster${missing === 1 ? "" : "s"} missing on the server.`;
+    }
   } catch (e) {
     if ((e as Error).name === "AbortError") return; // declined in confirmInexact
     await refresh({ silent: true }); // it may be refused for a state the list does not show yet; clears `error`
