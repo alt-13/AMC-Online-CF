@@ -236,7 +236,9 @@ loops it (`browser/sweep.ts`). Never write an unbounded server-side sweep.
 **8. Everything is tenant-scoped; `sub` == `tenant_id`.** Every `/api/*` route
 except `/api/auth/*` requires a valid Bearer access token; the JWT `sub` is the
 user id AND the tenant id. `getCatalog(env, tenantId, id)` and `ownedMovie()`
-enforce ownership — never query a catalog/movie without the tenant filter.
+enforce ownership — never query a catalog/movie without the tenant filter. A new
+`/api/catalog/:id/…` route goes into `catalogRoute` (`worker/index.ts`), which checks
+once for all of them, and into the second-account table in `worker/index.test.ts`.
 Poster keys are checked to start with `${tenant}/`.
 
 **9. Auth is WebCrypto, never bcrypt.** bcrypt (12 rounds) alone blows the 10 ms

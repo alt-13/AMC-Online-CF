@@ -568,204 +568,7 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
     });
   }
 
-  // POST /api/catalog/:id/movies  — create a blank/patched movie, next number.
-  if (seg[0] === "api" && seg[1] === "catalog" && seg[3] === "movies" && m === "POST") {
-    const cat = await db.getCatalog(env, t, seg[2]);
-    if (!cat) return err(404, "catalog not found");
-    const patch = (await req.json().catch(() => ({}))) as Partial<MovieRow>;
-    const num = await db.nextMovieNumber(env, cat.id);
-    const row = newMovieRow(crypto.randomUUID(), cat.id, num, patch, Date.now());
-    const content_rev = await db.bumpCatalogRev(env, cat.id, Date.now(), db.insertMovies(env, [row]));
-    return json({ ...row, content_rev }, 201);
-  }
-
-  // GET /api/catalog/:id/info
-  if (seg[0] === "api" && seg[1] === "catalog" && seg[3] === "info" && m === "GET") {
-    const cat = await db.getCatalog(env, t, seg[2]);
-    if (!cat) return err(404, "catalog not found");
-    const defs = await db.getCustomFieldDefs(env, cat.id);
-    const count = await env.DB.prepare(`SELECT COUNT(*) AS n FROM movies WHERE catalog_id = ?`)
-      .bind(cat.id)
-      .first<{ n: number }>();
-    return json({
-      ...withDisplayName(cat),
-      movie_count: count?.n ?? 0,
-      custom_field_defs: defs,
-      // Movies written since the last successful push. Rows predating the
-      // updated_at column read NULL and correctly do not count.
-      touched_since_sync: await db.countMoviesTouchedSince(env, cat.id, cat.last_sync_at ?? 0),
-    });
-  }
-
-  // GET /api/catalog/:id/movies?limit=&offset=  — one page of grid metadata.
-  // Always bounded so a huge catalog can't blow the D1 response / Worker memory;
-  // the client walks pages using `total`. Defaults to a full first page.
-  if (seg[0] === "api" && seg[1] === "catalog" && seg[3] === "movies" && m === "GET") {
-    const cat = await db.getCatalog(env, t, seg[2]);
-    if (!cat) return err(404, "catalog not found");
-    const MAX = 1000;
-    const limit = Math.min(MAX, Math.max(1, Number(url.searchParams.get("limit")) || 500));
-    const offset = Math.max(0, Number(url.searchParams.get("offset")) || 0);
-    const [movies, total] = await Promise.all([
-      db.listMovies(env, cat.id, { limit, offset }),
-      db.countMovies(env, cat.id),
-    ]);
-    return json({ movies, total, limit, offset });
-  }
-
-  // DELETE /api/catalog/:id?cursor=  — drop a catalog, its rows, and its R2
-  //   posters. Bounded per request: `next` is the cursor to call back with,
-  //   null when the sweep is done.
-  //
-  //   The ownership check runs on the FIRST call only. A continuation has no
-  //   catalog row left to check — it is the same tenant-rooted prefix sweep,
-  //   which is what enforces rule 8 here, and it is also how `supersede` hands
-  //   its leftover prefixes back to the browser to finish.
-  if (seg[0] === "api" && seg[1] === "catalog" && seg[2] && !seg[3] && m === "DELETE") {
-    const cursor = url.searchParams.get("cursor") ?? undefined;
-    if (!cursor && !(await db.getCatalog(env, t, seg[2]))) return err(404, "catalog not found");
-    return json({ next: await purgeCatalog(env, t, seg[2], cursor) });
-  }
-
-  // POST /api/catalog/:id/supersede  — after a cloud re-pull finishes, drop every
-  // OTHER catalog that shares this one's source_ref (the older copies of the same
-  // .amc). Runs only once the new import is complete, so a failed pull never
-  // destroys the previous copy — worst case you briefly keep a duplicate.
-  if (seg[0] === "api" && seg[1] === "catalog" && seg[3] === "supersede" && m === "POST") {
-    const cat = await db.getCatalog(env, t, seg[2]);
-    if (!cat) return err(404, "catalog not found");
-    if (!cat.source_ref) return json({ superseded: 0 });
-    const dupes = await db.catalogsBySource(env, t, cat.source_ref);
-    // Rows go now (cheap, and what the UI reads). The R2 sweep is bounded like
-    // every other one, so a dupe with more objects than one request can clear
-    // comes back in `pending`; the browser finishes it via DELETE
-    // /api/catalog/:id?cursor=.
-    const pending: Array<{ id: string; cursor: string }> = [];
-    let superseded = 0;
-    for (const d of dupes) {
-      if (d.id === cat.id) continue;
-      const next = await purgeCatalog(env, t, d.id);
-      if (next) pending.push({ id: d.id, cursor: next });
-      superseded += 1;
-    }
-    return json({ superseded, pending });
-  }
-
-  // POST /api/catalog/:id/reimport-begin?rev=&cursor=
-  //   Clear a catalog's contents so a fresh .amc can be imported INTO it,
-  //   keeping the catalog id and its source_ref. The sync baseline is dropped
-  //   until the finished re-import records a new one. With `rev`, answers 409
-  //   and drops nothing if content_rev has moved past it. The first call returns
-  //   `reimport`, the token this re-import's later writes carry.
-  //
-  //   Deliberately keeps everything under blobs/: those objects are content-
-  //   addressed, so the incoming import will re-reference most of them and the
-  //   dedup probe can skip re-uploading them. That is the whole reason a
-  //   re-import is cheap. Legacy per-movie objects ARE swept, since nothing
-  //   will reference them again.
-  if (seg[0] === "api" && seg[1] === "catalog" && seg[3] === "reimport-begin" && m === "POST") {
-    const cat = await db.getCatalog(env, t, seg[2]);
-    if (!cat) return err(404, "catalog not found");
-    // movies cascade to movie_extras; defs cascade from the catalog, so delete
-    // them explicitly (the catalog row itself must survive).
-    const cursor = url.searchParams.get("cursor") ?? undefined;
-    // Rows go on the first call only; a continuation is a pure R2 sweep, and its
-    // `rev` is outdated by that first call.
-    let reimport: number | null = null;
-    if (!cursor) {
-      const rev = optionalInt(url.searchParams.get("rev"));
-      if (rev === undefined) return err(400, "rev must be an integer");
-      reimport = await db.deleteCatalogContents(env, cat.id, Date.now(), rev);
-      if (reimport === null) return err(409, "the catalog was edited meanwhile");
-    }
-    const blobs = `${t}/${cat.id}/blobs/`;
-    const next = await sweepPrefix(env, `${t}/${cat.id}/`, cursor, (k) => k.startsWith(blobs));
-    return json({ ok: true, next, reimport });
-  }
-
-  // POST /api/catalog/:id/gc-posters?cursor=
-  //   Reclaim superseded poster blobs. Content addressing means a changed
-  //   poster writes a NEW key and leaves the old object behind (it may be shared
-  //   by identical artwork, so no write path may delete it) — this is where they
-  //   go. 409 and nothing deleted while an import is unfinished: its blobs look
-  //   unreferenced until its rows are in.
-  //
-  //   One R2 list page per request, cursor returned for the browser to loop:
-  //   a catalog can hold thousands of objects and a Worker has ~10 ms of CPU.
-  if (seg[0] === "api" && seg[1] === "catalog" && seg[3] === "gc-posters" && m === "POST") {
-    const cat = await db.getCatalog(env, t, seg[2]);
-    if (!cat) return err(404, "catalog not found");
-    const blobs = `${t}/${cat.id}/blobs/`;
-    // An import PUTs blobs BEFORE committing the rows that reference them, so a
-    // concurrent import would look like an orphan. Never touch anything recent.
-    const cutoff = Date.now() - 60 * 60 * 1000;
-    const listed = await env.R2.list({
-      prefix: blobs,
-      cursor: url.searchParams.get("cursor") ?? undefined,
-    });
-    // Read after the listing, right before the delete: a re-import may have begun
-    // since, or since the previous page.
-    const referenced = await db.referencedPosterKeys(env, cat.id);
-    if (!referenced) return err(409, "an import of this catalog is unfinished");
-    const stale = listed.objects
-      .filter((o) => !referenced.has(o.key) && o.uploaded.getTime() < cutoff)
-      .map((o) => o.key);
-    if (stale.length) await env.R2.delete(stale);
-    return json({
-      deleted: stale.length,
-      scanned: listed.objects.length,
-      next: listed.truncated ? listed.cursor : null,
-    });
-  }
-
-  // POST /api/catalog/:id/source-ref  { source_ref } — adopt a cloud origin for a
-  // catalog that had none (first push of a direct-upload library to the cloud).
-  if (seg[0] === "api" && seg[1] === "catalog" && seg[3] === "source-ref" && m === "POST") {
-    const cat = await db.getCatalog(env, t, seg[2]);
-    if (!cat) return err(404, "catalog not found");
-    const { source_ref } = (await req.json().catch(() => ({}))) as { source_ref?: string };
-    if (!source_ref) return err(400, "source_ref required");
-    await db.setCatalogSourceRef(env, cat.id, source_ref, Date.now());
-    return json({ id: cat.id, source_ref });
-  }
-
-  // POST /api/catalog/:id/sync-state  — record the outcome of a push.
-  //   The BROWSER computes the fingerprint (it is the only side that runs
-  //   megajs and holds the bytes), so it tells us; we just store it. Setting
-  //   remote_state = 'match' here is not a guess: we just wrote that file and
-  //   know its identity, so no re-check is needed. A finished re-import adds its
-  //   token as `reimport`. 409 when a later sync or re-import has overtaken what
-  //   is reported; after a push the row then reads "conflict".
-  if (seg[0] === "api" && seg[1] === "catalog" && seg[3] === "sync-state" && m === "POST") {
-    const cat = await db.getCatalog(env, t, seg[2]);
-    if (!cat) return err(404, "catalog not found");
-    const b = (await req.json().catch(() => ({}))) as Partial<{
-      synced_rev: number;
-      content_hash: string;
-      remote_fingerprint: string;
-      remote_size: number;
-      reimport: number;
-    }>;
-    if (
-      typeof b.synced_rev !== "number" ||
-      typeof b.content_hash !== "string" ||
-      typeof b.remote_fingerprint !== "string" ||
-      typeof b.remote_size !== "number"
-    ) {
-      return err(400, "synced_rev, content_hash, remote_fingerprint and remote_size required");
-    }
-    const reimport = optionalInt(b.reimport);
-    if (reimport === undefined) return err(400, "reimport must be an integer");
-    const stored = await db.setSyncState(env, cat.id, {
-      synced_rev: b.synced_rev,
-      content_hash: b.content_hash,
-      remote_fingerprint: b.remote_fingerprint,
-      remote_size: b.remote_size,
-      last_sync_at: Date.now(),
-    }, reimport);
-    if (!stored) return err(409, "the catalog was re-imported or synced meanwhile");
-    return json({ ok: true });
-  }
+  if (seg[1] === "catalog") return catalogRoute(req, env, url, t, seg);
 
   // POST /api/catalogs/remote-state  — batch-record remote check verdicts.
   //   One Mega login covers every catalog, so the whole pass lands in one
@@ -797,51 +600,6 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
     }
     await db.setRemoteStates(env, t, rows);
     return json({ updated: rows.length });
-  }
-
-  // GET /api/catalog/:id/export  — the row bundle for the browser rebuild.
-  //
-  // Three shapes, and only these three — a bare/unrecognised `part` is
-  // rejected rather than served:
-  //   ?part=meta                      -> catalog + defs + row counts (+ content_rev)
-  //   ?part=movies&limit=&offset=     -> one page of movies
-  //   ?part=extras&limit=&offset=     -> one page of extras
-  //
-  // The parts exist so the browser can fetch pages CONCURRENTLY (see
-  // browser/export.ts). There used to be a fourth, unparameterised shape that
-  // looped the same queries serially inside a single request to build the
-  // whole bundle at once — exactly the unbounded whole-catalog read this
-  // paging was added to get away from (see CLAUDE.md rule 7: a Worker request
-  // must never load more than a handful of rows). It had no caller — the only
-  // consumer is browser/export.ts, and it always sends a `part` — so it was
-  // removed rather than kept "just in case".
-  if (seg[0] === "api" && seg[1] === "catalog" && seg[3] === "export" && m === "GET") {
-    const cat = await db.getCatalog(env, t, seg[2]);
-    if (!cat) return err(404, "catalog not found");
-    const PAGE = 500;
-    const part = url.searchParams.get("part");
-    const limit = clampPagingParam(url.searchParams.get("limit"), PAGE, 1, PAGE);
-    const offset = clampPagingParam(url.searchParams.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER);
-
-    if (part === "meta") {
-      return json({
-        catalog: cat,
-        customFieldDefs: await db.getCustomFieldDefs(env, cat.id),
-        movieCount: await db.countMovies(env, cat.id),
-        extraCount: await db.countExtras(env, cat.id),
-        // The revision this bundle was read at. A push records THIS as
-        // synced_rev, so an edit made during a multi-minute upload stays
-        // pending instead of being silently marked synced.
-        content_rev: cat.content_rev,
-      });
-    }
-    if (part === "movies") {
-      return json(await db.listMoviesInFileOrder(env, cat.id, limit, offset));
-    }
-    if (part === "extras") {
-      return json(await db.getAllExtras(env, cat.id, { limit, offset }));
-    }
-    return err(400, "part must be one of: meta, movies, extras");
   }
 
   // Movie item routes: /api/movies/:id
@@ -906,6 +664,249 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
       await deleteLegacyPosters(env, t, [movie.poster_key, ...extras.map((e) => e.poster_key)]);
       return json({ content_rev });
     }
+  }
+
+  return err(404, "not found");
+}
+
+/** The routes catalogRoute answers besides DELETE: "<method> <segment after :id>". */
+const CATALOG_ROUTES = new Set([
+  "POST movies", "GET info", "GET movies", "POST supersede", "POST reimport-begin",
+  "POST gc-posters", "POST source-ref", "POST sync-state", "GET export",
+]);
+
+/** /api/catalog/:id/… — every route but a continued DELETE needs a catalog of this
+ *  tenant (rule 8), checked once here. */
+async function catalogRoute(req: Request, env: Env, url: URL, t: string, seg: string[]): Promise<Response> {
+  // DELETE /api/catalog/:id?cursor=  — drop a catalog, its rows, and its R2
+  //   posters. Bounded per request: `next` is the cursor to call back with,
+  //   null when the sweep is done.
+  //
+  //   The ownership check runs on the FIRST call only. A continuation has no
+  //   catalog row left to check — it is the same tenant-rooted prefix sweep,
+  //   which is what enforces rule 8 here, and it is also how `supersede` hands
+  //   its leftover prefixes back to the browser to finish.
+  if (seg[2] && !seg[3] && req.method === "DELETE") {
+    const cursor = url.searchParams.get("cursor") ?? undefined;
+    if (!cursor && !(await db.getCatalog(env, t, seg[2]))) return err(404, "catalog not found");
+    return json({ next: await purgeCatalog(env, t, seg[2], cursor) });
+  }
+
+  const route = `${req.method} ${seg[3]}`;
+  if (!CATALOG_ROUTES.has(route)) return err(404, "not found");
+  const cat = await db.getCatalog(env, t, seg[2]);
+  if (!cat) return err(404, "catalog not found");
+
+  // POST /api/catalog/:id/movies  — create a blank/patched movie, next number.
+  if (route === "POST movies") {
+    const patch = (await req.json().catch(() => ({}))) as Partial<MovieRow>;
+    const num = await db.nextMovieNumber(env, cat.id);
+    const row = newMovieRow(crypto.randomUUID(), cat.id, num, patch, Date.now());
+    const content_rev = await db.bumpCatalogRev(env, cat.id, Date.now(), db.insertMovies(env, [row]));
+    return json({ ...row, content_rev }, 201);
+  }
+
+  // GET /api/catalog/:id/info
+  if (route === "GET info") {
+    const defs = await db.getCustomFieldDefs(env, cat.id);
+    const count = await env.DB.prepare(`SELECT COUNT(*) AS n FROM movies WHERE catalog_id = ?`)
+      .bind(cat.id)
+      .first<{ n: number }>();
+    return json({
+      ...withDisplayName(cat),
+      movie_count: count?.n ?? 0,
+      custom_field_defs: defs,
+      // Movies written since the last successful push. Rows predating the
+      // updated_at column read NULL and correctly do not count.
+      touched_since_sync: await db.countMoviesTouchedSince(env, cat.id, cat.last_sync_at ?? 0),
+    });
+  }
+
+  // GET /api/catalog/:id/movies?limit=&offset=  — one page of grid metadata.
+  // Always bounded so a huge catalog can't blow the D1 response / Worker memory;
+  // the client walks pages using `total`. Defaults to a full first page.
+  if (route === "GET movies") {
+    const MAX = 1000;
+    const limit = Math.min(MAX, Math.max(1, Number(url.searchParams.get("limit")) || 500));
+    const offset = Math.max(0, Number(url.searchParams.get("offset")) || 0);
+    const [movies, total] = await Promise.all([
+      db.listMovies(env, cat.id, { limit, offset }),
+      db.countMovies(env, cat.id),
+    ]);
+    return json({ movies, total, limit, offset });
+  }
+
+  // POST /api/catalog/:id/supersede  — after a cloud re-pull finishes, drop every
+  // OTHER catalog that shares this one's source_ref (the older copies of the same
+  // .amc). Runs only once the new import is complete, so a failed pull never
+  // destroys the previous copy — worst case you briefly keep a duplicate.
+  if (route === "POST supersede") {
+    if (!cat.source_ref) return json({ superseded: 0 });
+    const dupes = await db.catalogsBySource(env, t, cat.source_ref);
+    // Rows go now (cheap, and what the UI reads). The R2 sweep is bounded like
+    // every other one, so a dupe with more objects than one request can clear
+    // comes back in `pending`; the browser finishes it via DELETE
+    // /api/catalog/:id?cursor=.
+    const pending: Array<{ id: string; cursor: string }> = [];
+    let superseded = 0;
+    for (const d of dupes) {
+      if (d.id === cat.id) continue;
+      const next = await purgeCatalog(env, t, d.id);
+      if (next) pending.push({ id: d.id, cursor: next });
+      superseded += 1;
+    }
+    return json({ superseded, pending });
+  }
+
+  // POST /api/catalog/:id/reimport-begin?rev=&cursor=
+  //   Clear a catalog's contents so a fresh .amc can be imported INTO it,
+  //   keeping the catalog id and its source_ref. The sync baseline is dropped
+  //   until the finished re-import records a new one. With `rev`, answers 409
+  //   and drops nothing if content_rev has moved past it. The first call returns
+  //   `reimport`, the token this re-import's later writes carry.
+  //
+  //   Deliberately keeps everything under blobs/: those objects are content-
+  //   addressed, so the incoming import will re-reference most of them and the
+  //   dedup probe can skip re-uploading them. That is the whole reason a
+  //   re-import is cheap. Legacy per-movie objects ARE swept, since nothing
+  //   will reference them again.
+  if (route === "POST reimport-begin") {
+    // movies cascade to movie_extras; defs cascade from the catalog, so delete
+    // them explicitly (the catalog row itself must survive).
+    const cursor = url.searchParams.get("cursor") ?? undefined;
+    // Rows go on the first call only; a continuation is a pure R2 sweep, and its
+    // `rev` is outdated by that first call.
+    let reimport: number | null = null;
+    if (!cursor) {
+      const rev = optionalInt(url.searchParams.get("rev"));
+      if (rev === undefined) return err(400, "rev must be an integer");
+      reimport = await db.deleteCatalogContents(env, cat.id, Date.now(), rev);
+      if (reimport === null) return err(409, "the catalog was edited meanwhile");
+    }
+    const blobs = `${t}/${cat.id}/blobs/`;
+    const next = await sweepPrefix(env, `${t}/${cat.id}/`, cursor, (k) => k.startsWith(blobs));
+    return json({ ok: true, next, reimport });
+  }
+
+  // POST /api/catalog/:id/gc-posters?cursor=
+  //   Reclaim superseded poster blobs. Content addressing means a changed
+  //   poster writes a NEW key and leaves the old object behind (it may be shared
+  //   by identical artwork, so no write path may delete it) — this is where they
+  //   go. 409 and nothing deleted while an import is unfinished: its blobs look
+  //   unreferenced until its rows are in.
+  //
+  //   One R2 list page per request, cursor returned for the browser to loop:
+  //   a catalog can hold thousands of objects and a Worker has ~10 ms of CPU.
+  if (route === "POST gc-posters") {
+    const blobs = `${t}/${cat.id}/blobs/`;
+    // An import PUTs blobs BEFORE committing the rows that reference them, so a
+    // concurrent import would look like an orphan. Never touch anything recent.
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    const listed = await env.R2.list({
+      prefix: blobs,
+      cursor: url.searchParams.get("cursor") ?? undefined,
+    });
+    // Read after the listing, right before the delete: a re-import may have begun
+    // since, or since the previous page.
+    const referenced = await db.referencedPosterKeys(env, cat.id);
+    if (!referenced) return err(409, "an import of this catalog is unfinished");
+    const stale = listed.objects
+      .filter((o) => !referenced.has(o.key) && o.uploaded.getTime() < cutoff)
+      .map((o) => o.key);
+    if (stale.length) await env.R2.delete(stale);
+    return json({
+      deleted: stale.length,
+      scanned: listed.objects.length,
+      next: listed.truncated ? listed.cursor : null,
+    });
+  }
+
+  // POST /api/catalog/:id/source-ref  { source_ref } — adopt a cloud origin for a
+  // catalog that had none (first push of a direct-upload library to the cloud).
+  if (route === "POST source-ref") {
+    const { source_ref } = (await req.json().catch(() => ({}))) as { source_ref?: string };
+    if (!source_ref) return err(400, "source_ref required");
+    await db.setCatalogSourceRef(env, cat.id, source_ref, Date.now());
+    return json({ id: cat.id, source_ref });
+  }
+
+  // POST /api/catalog/:id/sync-state  — record the outcome of a push.
+  //   The BROWSER computes the fingerprint (it is the only side that runs
+  //   megajs and holds the bytes), so it tells us; we just store it. Setting
+  //   remote_state = 'match' here is not a guess: we just wrote that file and
+  //   know its identity, so no re-check is needed. A finished re-import adds its
+  //   token as `reimport`. 409 when a later sync or re-import has overtaken what
+  //   is reported; after a push the row then reads "conflict".
+  if (route === "POST sync-state") {
+    const b = (await req.json().catch(() => ({}))) as Partial<{
+      synced_rev: number;
+      content_hash: string;
+      remote_fingerprint: string;
+      remote_size: number;
+      reimport: number;
+    }>;
+    if (
+      typeof b.synced_rev !== "number" ||
+      typeof b.content_hash !== "string" ||
+      typeof b.remote_fingerprint !== "string" ||
+      typeof b.remote_size !== "number"
+    ) {
+      return err(400, "synced_rev, content_hash, remote_fingerprint and remote_size required");
+    }
+    const reimport = optionalInt(b.reimport);
+    if (reimport === undefined) return err(400, "reimport must be an integer");
+    const stored = await db.setSyncState(env, cat.id, {
+      synced_rev: b.synced_rev,
+      content_hash: b.content_hash,
+      remote_fingerprint: b.remote_fingerprint,
+      remote_size: b.remote_size,
+      last_sync_at: Date.now(),
+    }, reimport);
+    if (!stored) return err(409, "the catalog was re-imported or synced meanwhile");
+    return json({ ok: true });
+  }
+
+  // GET /api/catalog/:id/export  — the row bundle for the browser rebuild.
+  //
+  // Three shapes, and only these three — a bare/unrecognised `part` is
+  // rejected rather than served:
+  //   ?part=meta                      -> catalog + defs + row counts (+ content_rev)
+  //   ?part=movies&limit=&offset=     -> one page of movies
+  //   ?part=extras&limit=&offset=     -> one page of extras
+  //
+  // The parts exist so the browser can fetch pages CONCURRENTLY (see
+  // browser/export.ts). There used to be a fourth, unparameterised shape that
+  // looped the same queries serially inside a single request to build the
+  // whole bundle at once — exactly the unbounded whole-catalog read this
+  // paging was added to get away from (see CLAUDE.md rule 7: a Worker request
+  // must never load more than a handful of rows). It had no caller — the only
+  // consumer is browser/export.ts, and it always sends a `part` — so it was
+  // removed rather than kept "just in case".
+  if (route === "GET export") {
+    const PAGE = 500;
+    const part = url.searchParams.get("part");
+    const limit = clampPagingParam(url.searchParams.get("limit"), PAGE, 1, PAGE);
+    const offset = clampPagingParam(url.searchParams.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER);
+
+    if (part === "meta") {
+      return json({
+        catalog: cat,
+        customFieldDefs: await db.getCustomFieldDefs(env, cat.id),
+        movieCount: await db.countMovies(env, cat.id),
+        extraCount: await db.countExtras(env, cat.id),
+        // The revision this bundle was read at. A push records THIS as
+        // synced_rev, so an edit made during a multi-minute upload stays
+        // pending instead of being silently marked synced.
+        content_rev: cat.content_rev,
+      });
+    }
+    if (part === "movies") {
+      return json(await db.listMoviesInFileOrder(env, cat.id, limit, offset));
+    }
+    if (part === "extras") {
+      return json(await db.getAllExtras(env, cat.id, { limit, offset }));
+    }
+    return err(400, "part must be one of: meta, movies, extras");
   }
 
   return err(404, "not found");

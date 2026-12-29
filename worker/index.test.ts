@@ -901,6 +901,30 @@ describe("a second account (rule 8)", () => {
   });
 });
 
+it("tells an unknown library from an unknown route", async () => {
+  const id = await importBytes(amc(library([film(1, "A")])));
+  const answer = async (method: string, path: string) => {
+    const res = await send(path, { method });
+    return [res.status, ((await res.json()) as { error?: string }).error];
+  };
+  for (const [method, path] of [
+    ["GET", "/api/catalog"], ["GET", "/api/catalog/$C"], ["POST", "/api/catalog/$C"], ["GET", "/api/catalog/$C/nope"],
+    ["PUT", "/api/catalog/$C/movies"], ["DELETE", "/api/catalog/$C/info"], ["GET", "/api/catalog/$C/supersede"],
+    ["POST", "/api/catalog/$C/export"],
+  ]) {
+    for (const c of [id, "unknown"]) {
+      expect([path, await answer(method, path.replace("$C", c))]).toEqual([path, [404, "not found"]]);
+    }
+  }
+  expect(await answer("GET", "/api/catalog/unknown/info")).toEqual([404, "catalog not found"]);
+  // The library is checked before the request itself.
+  expect(await answer("GET", "/api/catalog/unknown/export")).toEqual([404, "catalog not found"]);
+  expect((await answer("GET", `/api/catalog/${id}/export`))[0]).toBe(400);
+  expect((await answer("GET", `/api/catalog/${id}/info/more`))[0]).toBe(200);
+  expect(await answer("DELETE", "/api/catalog/unknown")).toEqual([404, "catalog not found"]);
+  expect(await answer("DELETE", "/api/catalog/unknown?cursor=x")).toEqual([200, undefined]);
+});
+
 describe("login rate limit", () => {
   const login = (ip: string) =>
     worker.fetch(
