@@ -379,10 +379,10 @@ export const onedriveConnector: CloudConnector = {
     return upload(asSession(session), handle, name, bytes, onProgress);
   },
 
-  async pushToPath(session, path, fallbackName, bytes, onProgress) {
+  async pushToPath(session, path, bytes, onProgress) {
     const s = asSession(session);
     const { segments, filename } = splitAmcPath(path);
-    const name = filename ?? (isAmcName(fallbackName) ? fallbackName : `${fallbackName}.amc`);
+    const name = filename!;
     const parentId = await ensureFolderAt(s, segments);
     const stat = await upload(s, parentId, name, bytes, onProgress);
     return { sourceRef: formatSourceRef("onedrive", parentId, name), stat };

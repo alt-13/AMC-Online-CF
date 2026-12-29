@@ -109,11 +109,11 @@ export interface CloudConnector {
     onProgress?: ByteProgress,
   ): Promise<RemoteStat>;
 
-  /** Push to a user-chosen path, creating folders as needed. */
+  /** Push to a user-chosen path, creating folders as needed. `path` must name the
+   *  file (see targetPath in cloudref.ts). */
   pushToPath(
     session: unknown,
     path: string,
-    fallbackName: string,
     bytes: Uint8Array,
     onProgress?: ByteProgress,
   ): Promise<{ sourceRef: string; stat: RemoteStat }>;

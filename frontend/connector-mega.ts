@@ -4,7 +4,7 @@
 // folder handles, and the `c` fingerprint attribute. cloud.ts sees none of it.
 
 import { Storage, File as MegaFile } from "megajs";
-import { isAmcName, splitAmcPath } from "../browser/cloudpath";
+import { splitAmcPath } from "../browser/cloudpath";
 import {
   loginToMega,
   loadTree,
@@ -128,12 +128,10 @@ export const megaConnector: CloudConnector = {
     return replaceInFolder(storage, folder, name, bytes, onProgress);
   },
 
-  async pushToPath(session, path, fallbackName, bytes, onProgress) {
+  async pushToPath(session, path, bytes, onProgress) {
     const storage = asStorage(session);
     const { segments, filename } = splitAmcPath(path);
-    const name =
-      filename ??
-      (isAmcName(fallbackName) ? fallbackName : `${fallbackName}.amc`);
+    const name = filename!;
     const folder = segments.length
       ? await ensureFolderAt(storage, segments)
       : (storage.root as unknown as MegaFile);

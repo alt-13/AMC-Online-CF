@@ -136,7 +136,7 @@ vi.mock("./connector", () => {
       h.remote.set(locator.split(":")[1], content);
       return { fingerprint: content, size: bytes.byteLength };
     },
-    pushToPath: async (session: unknown, path: string, _n: string, bytes: Uint8Array) => {
+    pushToPath: async (session: unknown, path: string, bytes: Uint8Array) => {
       const content = new TextDecoder().decode(bytes);
       h.uploads.push({ session, content });
       h.remote.set(path.slice(1), content);

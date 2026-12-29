@@ -756,9 +756,8 @@ export async function pushAdoptingOrigin(
   opts: { overwrite?: boolean } = {},
 ): Promise<string> {
   const connector = connectorFor(provider);
-  const fallbackName = catalog.name || "catalog";
   // Spelled out in full so the check and the push agree on the file.
-  const target = targetPath(path, fallbackName);
+  const target = targetPath(path, catalog.name || "catalog");
   const tx = beginTransfer(catalog.id, "building");
   let conn: Connection | null = null;
   try {
@@ -775,7 +774,7 @@ export async function pushAdoptingOrigin(
     tx.progress(0, bytes.byteLength, "uploading");
     onProgress?.(0, bytes.byteLength, "uploading");
     const { sourceRef, stat } = await connector.pushToPath(
-      remote, target, fallbackName, bytes, (up, total) => {
+      remote, target, bytes, (up, total) => {
         tx.progress(up, total, "uploading");
         onProgress?.(up, total, "uploading");
       },

@@ -321,10 +321,10 @@ export const dropboxConnector: CloudConnector = {
     return stat;
   },
 
-  async pushToPath(session, path, fallbackName, bytes, onProgress) {
+  async pushToPath(session, path, bytes, onProgress) {
     const s = asSession(session);
     const { segments, filename } = splitAmcPath(path);
-    const name = filename ?? (isAmcName(fallbackName) ? fallbackName : `${fallbackName}.amc`);
+    const name = filename!;
     const target = joinPath(folderPath(segments), name);
     const { entry, stat } = await upload(s, target, bytes, onProgress);
     // Dropbox lowercases paths; take the parent it actually committed to.

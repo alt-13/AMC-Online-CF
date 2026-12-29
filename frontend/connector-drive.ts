@@ -404,10 +404,10 @@ export const driveConnector: CloudConnector = {
     );
   },
 
-  async pushToPath(session, path, fallbackName, bytes, onProgress) {
+  async pushToPath(session, path, bytes, onProgress) {
     const s = asSession(session);
     const { segments, filename } = splitAmcPath(path);
-    const name = filename ?? (isAmcName(fallbackName) ? fallbackName : `${fallbackName}.amc`);
+    const name = filename!;
     const parentId = await ensureFolderIdAt(s, segments);
     const existing = await childNamed(s, parentId, name, false);
     const stat = await upload(
