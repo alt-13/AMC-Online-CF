@@ -496,6 +496,13 @@ describe("first push to a path", () => {
     expect(h.uploads).toEqual([]);
   });
 
+  it("does not upload a library whose import finishes during the build", async () => {
+    h.row.content_hash = "";
+    h.onBuild = () => { h.row.content_hash = null; };
+    await expect(cloud.pushAdoptingOrigin(row(), "p1", "/b.amc")).rejects.toEqual(moved("unfinished"));
+    expect(h.uploads).toEqual([]);
+  });
+
   it("tells a taken path from a free one, and neither from a failed lookup", async () => {
     expect(await cloud.findPushTarget("p1", "/a.amc")).toBe(REF);
     expect(await cloud.findPushTarget("p1", "/b.amc")).toBeNull();

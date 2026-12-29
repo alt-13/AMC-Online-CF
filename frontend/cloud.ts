@@ -761,6 +761,7 @@ export async function pushAdoptingOrigin(
   const tx = beginTransfer(catalog.id, "building");
   let conn: Connection | null = null;
   try {
+    refuseIfMoved(await cf.catalogInfo(catalog.id), true); // an import finishing during the build would pass the check below
     conn = await openSession(provider);
     const { bytes, contentRev } = await buildAmcFile(catalog.id, {
       ...session(),
