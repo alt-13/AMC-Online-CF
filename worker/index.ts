@@ -342,9 +342,9 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
   }
 
   // POST /api/import/abort?catalogId=&cursor=  — roll back a failed/partial
-  // import: drop the catalog rows (if the catalog row was created) and sweep
-  // every R2 poster under this catalog's prefix, including ones uploaded before
-  // any row existed. Always tenant-scoped (`${t}/…`), so it can only ever touch
+  // import: drop the catalog rows (if the catalog row still exists) and sweep
+  // every R2 poster under this catalog's prefix, including ones uploaded after
+  // the library was deleted or, by an older client, before it was created. Always tenant-scoped (`${t}/…`), so it can only ever touch
   // the caller's data. Bounded per request: `next` is the cursor to call back
   // with, null when the prefix is clear.
   if (p === "/api/import/abort" && m === "POST") {
@@ -1046,7 +1046,7 @@ async function sweepPrefix(
 
 /**
  * Drop a catalog's rows (movies/defs/extras cascade) and sweep its R2 posters —
- * including posters uploaded before any row existed. The row delete happens on
+ * including posters that have no catalog row. The row delete happens on
  * the FIRST call only (`cursor` undefined); later calls just continue the
  * sweep. Returns the cursor to resume from, or null when nothing is left.
  *

@@ -129,7 +129,7 @@ describe("importAmcFile", () => {
     expect(calls.some((c) => c.endsWith("/supersede"))).toBe(false);
   });
 
-  it("uploads every poster (in parallel) before creating the catalog", async () => {
+  it("uploads every poster (in parallel) after creating the catalog, before its films", async () => {
     const { calls, fetcher } = stub();
     const movies = [
       movie("A", new Uint8Array([1, 2, 3])),
@@ -140,8 +140,10 @@ describe("importAmcFile", () => {
 
     const posters = calls.filter((c) => c === "/api/import/poster");
     expect(posters).toHaveLength(3);
-    // Posters land before the catalog row (export/UI expect the bytes present).
-    expect(calls.lastIndexOf("/api/import/poster")).toBeLessThan(calls.indexOf("/api/import/catalog"));
+    // The row first, so that a killed import can be deleted along with its posters.
+    expect(calls.indexOf("/api/import/catalog")).toBeLessThan(calls.indexOf("/api/import/poster"));
+    expect(calls.lastIndexOf("/api/import/poster"))
+      .toBeLessThan(calls.findIndex((c) => c.startsWith("/api/import/movies")));
   });
 
   it("rolls back if a poster upload fails", async () => {
@@ -151,8 +153,8 @@ describe("importAmcFile", () => {
       importAmcFile(amcBlob(movies), { tenantId: "t1", fetcher }),
     ).rejects.toThrow(/poster upload failed/);
     expect(calls.some((c) => c.startsWith("/api/import/abort"))).toBe(true);
-    // Never reached catalog creation.
-    expect(calls).not.toContain("/api/import/catalog");
+    // Never reached the films.
+    expect(calls.some((c) => c.startsWith("/api/import/movies"))).toBe(false);
   });
 });
 
@@ -350,11 +352,13 @@ describe("re-import into an existing catalog", () => {
       calls.push(path.split("?")[0]);
       return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
     };
-    const id = await importAmcFile(amcBlob(), {
+    const id = await importAmcFile(amcBlob([movie("A", new Uint8Array([1]))]), {
       tenantId: "t1", fetcher, reimportInto: "CAT", sourceRef: "mega:f:films.amc",
     });
     expect(id).toBe("CAT");
-    expect(calls).toContain("/api/catalog/CAT/reimport-begin");
+    // The old films go only once the posters are up, so a failed upload costs nothing.
+    expect(calls).toContain("/api/import/poster");
+    expect(calls.indexOf("/api/catalog/CAT/reimport-begin")).toBeGreaterThan(calls.indexOf("/api/import/poster"));
     expect(calls).not.toContain("/api/import/catalog");
     expect(calls).not.toContain("/api/catalog/CAT/supersede");
   });

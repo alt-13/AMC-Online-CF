@@ -109,7 +109,8 @@ later write of that re-import carries it, and the insert itself checks it: 409 a
 nothing written once a newer one began. A client without a token is not checked.
 
 A new import is marked unfinished too, from the request that creates the library
-until `POST /api/import/finish`, before `supersede` drops older copies. Its token is
+(before any poster is uploaded) until `POST /api/import/finish`, before `supersede`
+drops older copies. Its token is
 the constant -1 in `synced_rev`, so a re-import into the unfinished library ("Take
 remote") overtakes it. The overtaken import must not roll the library back:
 `/api/import/abort` answers 409.

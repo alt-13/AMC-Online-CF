@@ -209,10 +209,26 @@ export async function importAmcFile(file: Blob, opts: ImportOptions): Promise<st
     // Kept apart from `name`, which must reach the export unchanged.
     rows.catalog.display_name = opts.fallbackName?.trim() ?? "";
 
+    // 1. Create the catalog + custom field definitions. Before the posters, so that
+    //    an import killed during their upload leaves a library that can be deleted.
+    let token: number | undefined; // sent along with every later write
+    if (!reimport) {
+      const created = await send(
+        "/api/import/catalog",
+        {
+          method: "POST",
+          body: JSON.stringify({ catalog: rows.catalog, customFieldDefs: rows.customFieldDefs, unfinished: true }),
+        },
+        { "content-type": "application/json" },
+      );
+      if (!created.ok) throw await serverError(created, `catalog create failed (${created.status})`);
+      // An older Worker sends none: it did not mark the library, so nothing to finish.
+      token = ((await created.json()) as { reimport?: number }).reimport;
+    }
+
     // Drop posters R2 already holds. On a re-import where a few movies changed
     // this removes almost all of the poster traffic. Skipped for a brand-new
-    // catalog: at this point its row does not exist in D1 yet, so the probe
-    // would just 404 and fall back to uploading everything anyway.
+    // catalog, which has none yet.
     const existingCatalogId = opts.reimportInto ?? opts.catalogId;
     const present = existingCatalogId ? await existingBlobKeys(send, existingCatalogId) : new Set<string>();
     const toUpload = present.size ? posterJobs.filter((j) => !present.has(j.key)) : posterJobs;
@@ -220,10 +236,8 @@ export async function importAmcFile(file: Blob, opts: ImportOptions): Promise<st
     // Upload posters with a small pool of concurrent PUTs (overlaps latency).
     await uploadPosters(send, toUpload, opts.onProgress);
 
-    // 1. Create the catalog + custom field definitions — or, for a re-import,
-    //    clear the existing catalog's contents, then give the kept row the new
-    //    file's header before any of its movies go in.
-    let token: number | undefined; // sent along with every later write
+    // For a re-import, clear the existing catalog's contents only now, then give
+    // the kept row the new file's header before any of its movies go in.
     if (reimport) {
       // Bounded per request: the route clears a few R2 pages and hands back a
       // cursor, so loop it until the stale (non-blob) objects are gone.
@@ -238,18 +252,6 @@ export async function importAmcFile(file: Blob, opts: ImportOptions): Promise<st
         { "content-type": "application/json" },
       );
       if (!defs.ok) throw await stepFailed("custom field defs", defs);
-    } else {
-      const created = await send(
-        "/api/import/catalog",
-        {
-          method: "POST",
-          body: JSON.stringify({ catalog: rows.catalog, customFieldDefs: rows.customFieldDefs, unfinished: true }),
-        },
-        { "content-type": "application/json" },
-      );
-      if (!created.ok) throw await serverError(created, `catalog create failed (${created.status})`);
-      // An older Worker sends none: it did not mark the library, so nothing to finish.
-      token = ((await created.json()) as { reimport?: number }).reimport;
     }
 
     // 2. Insert movies in chunks, carrying each chunk's extras alongside.

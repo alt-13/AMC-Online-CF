@@ -55,7 +55,7 @@ touches at most a handful of D1 rows and one poster — so 128 MB is never in pl
 | `worker/extinfo.ts` | Worker | `ExtInfo` type + 7-day TTL for the display-only ratings/streaming cache (`ext_info`, migration 0005) |
 | `worker/movie-new.ts` | Worker | `newMovieRow` — build a full movie row (schema defaults + patch) for next-number create |
 | `worker/db.ts` | Worker | prepared-statement D1 helpers |
-| `browser/import.ts` | browser | `importAmcFile(file, opts)` — parse, upload posters, chunked row commit |
+| `browser/import.ts` | browser | `importAmcFile(file, opts)` — parse, create the library, upload posters, chunked row commit |
 | `browser/export.ts` | browser | `exportAmcFile` / `downloadAmcFile` — fetch bundle, rebuild, download |
 | `browser/amcjob.ts` + `amc.worker.ts` + `amcworker.ts` | browser | parse/serialize off the main thread (one Web Worker per job) |
 | `browser/pool.ts` / `sweep.ts` | browser | bounded-concurrency task pool / client-driven paged R2 sweeps |

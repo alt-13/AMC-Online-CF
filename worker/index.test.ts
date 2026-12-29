@@ -207,17 +207,18 @@ describe("a new import", () => {
       return send(path, ...rest);
     };
   };
-  /** The tab dies between the batches: nothing is sent any more, not even the rollback. */
-  const killed = async (over = {}) => {
+  const withPosters = amc(library([film(1, "A", { picture: pic(1) }), film(2, "B", { picture: pic(2) })]));
+  /** The tab dies after the first request to `last`: nothing is sent any more, not even the rollback. */
+  const killed = async (over = {}, last = "/api/import/movies", file = source) => {
     let dead = false;
     const fetcher: AuthedFetch = async (path, ...rest) => {
       if (dead) throw new Error("tab closed");
       const res = await send(path, ...rest);
-      dead = path.startsWith("/api/import/movies");
+      dead ||= path.startsWith(last);
       return res;
     };
     const before = new Set((await api("/api/catalogs")).map((c: { id: string }) => c.id));
-    await expect(importBytes(source, { chunkSize: 1, fetcher, ...over })).rejects.toThrow("tab closed");
+    await expect(importBytes(file, { chunkSize: 1, fetcher, ...over })).rejects.toThrow("tab closed");
     return (await api("/api/catalogs")).find((c: { id: string }) => !before.has(c.id)).id as string;
   };
 
@@ -228,6 +229,54 @@ describe("a new import", () => {
     await api(`/api/catalog/${id}`, "DELETE");
     expect(await downloaded(await importBytes(source))).toEqual(source);
     expect(await api("/api/catalogs")).toHaveLength(1);
+  });
+
+  it("killed during the poster upload leaves an unfinished library, deleted with every poster", async () => {
+    const id = await killed({}, "/api/import/poster", withPosters);
+    expect(store.size).toBeGreaterThan(0);
+    expect((await listed(id)).content_hash).toBe("");
+    await expect(downloaded(id)).rejects.toMatchObject({ name: "UnfinishedReimportError", films: 0 });
+    await api(`/api/catalog/${id}`, "DELETE");
+    expect(await api("/api/catalogs")).toEqual([]);
+    expect(store.size).toBe(0);
+  });
+
+  /** Runs `act` before the second poster is stored, which then fails if `act` returns a response. */
+  const atSecondPoster = (act: () => Promise<Response | void>): AuthedFetch => {
+    let posters = 0;
+    return async (path, ...rest) =>
+      (path === "/api/import/poster" && ++posters === 2 && (await act())) || send(path, ...rest);
+  };
+
+  it("whose poster upload fails is rolled back, posters included", async () => {
+    const fetcher = atSecondPoster(async () => new Response("boom", { status: 503 }));
+    await expect(importBytes(withPosters, { fetcher })).rejects.toThrow(/poster upload failed \(503\)/);
+    expect(await api("/api/catalogs")).toEqual([]);
+    expect(store.size).toBe(0);
+  });
+
+  it("deleted elsewhere during the poster upload leaves no posters", async () => {
+    const fetcher = atSecondPoster(async () => {
+      await api(`/api/catalog/${(await api("/api/catalogs"))[0].id}`, "DELETE");
+    });
+    await expect(importBytes(withPosters, { fetcher })).rejects.toThrow("catalog not found");
+    expect(await api("/api/catalogs")).toEqual([]);
+    expect(store.size).toBe(0);
+  });
+
+  it.each([
+    ["fails", new Response("boom", { status: 503 }), /poster upload failed/],
+    ["goes on", undefined, /Another re-import/],
+  ])("overtaken by a re-import during the poster upload, which then %s, keeps the re-import's posters", async (_n, reply, message) => {
+    let id = "";
+    const fetcher = atSecondPoster(async () => {
+      id = (await api("/api/catalogs"))[0].id;
+      await importBytes(withPosters, { reimportInto: id });
+      return reply;
+    });
+    await expect(importBytes(withPosters, { fetcher })).rejects.toThrow(message);
+    expect(await exported(id)).toEqual(withPosters);
+    expect(store.size).toBe(2);
   });
 
   it.each([3, 0])("that finished with %i films is not marked", async (n) => {

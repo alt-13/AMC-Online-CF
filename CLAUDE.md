@@ -81,7 +81,7 @@ export:   browser: GET bundle(D1) → fetch posters(R2) → rowsToCatalog → se
 │   ├── movie-new.ts    ← newMovieRow: build a full movie row from an edit patch (next-number create)
 │   └── db.ts           ← prepared-statement D1 helpers (Env binding lives here) + user_cloud + user_settings + generic per-user api keys (getApiKey/setApiKey: omdb, tmdb) + ext_info cache (getExtInfo/putExtInfo) + SORT_TITLE_SQL (listMovies MUST order by it verbatim, else idx_movies_sort is ignored; MovieListView.sortsBefore mirrors that order; 0004 dropped movies.sort_title)
 ├── browser/
-│   ├── import.ts       ← importAmcFile(file, opts): parse, upload posters, chunked row commit
+│   ├── import.ts       ← importAmcFile(file, opts): parse, create the library, upload posters, chunked row commit
 │   ├── export.ts       ← exportAmcFile/downloadAmcFile: fetch bundle, rebuild, download
 │   ├── amcjob.ts       ← the two CPU-bound halves (parse→rows, rows→bytes) as one pure runAmcJob
 │   ├── amc.worker.ts   ← Web Worker shim over runAmcJob
@@ -263,10 +263,11 @@ bytes with the session header → `URL.createObjectURL`) and revoke it when the
 element unmounts.
 
 **11. Imports are chunked and idempotent-ish per catalog.** `importAmcFile`
-uploads posters first (PUT `/api/import/poster`), then POSTs the catalog +
-custom-field defs, then POSTs movies in chunks (default 200) to
-`/api/import/movies`, then `/api/import/finish`. Until that the new library is marked
-unfinished (`content_hash = ''`), like a re-import (SYNC.md). Keep chunk sizes small enough that a single request stays
+POSTs the catalog + custom-field defs first, so an import killed at any point can be
+deleted, then PUTs the posters (`/api/import/poster`), then POSTs movies in chunks
+(default 200) to `/api/import/movies`, then `/api/import/finish`. Until that the new library is marked
+unfinished (`content_hash = ''`), like a re-import (SYNC.md).
+A re-import uploads its posters before it clears the old rows. Keep chunk sizes small enough that a single request stays
 well under Worker limits. Every import, bulk add included, must register in
 `transfers` (`frontend/cloud.ts`), or closing the tab midway gives no warning.
 

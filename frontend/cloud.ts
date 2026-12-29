@@ -91,8 +91,8 @@ export function beginTransfer(catalogId: string, phase: string, replacing = fals
   };
 }
 
-// "may": until the first rows are written, closing the tab leaves no library, or
-// the old contents of the re-imported one.
+// "may": closing the tab early on leaves no library (until it is created, before
+// the posters), or the old contents of the re-imported one (until its posters are up).
 const NEW_IMPORT_NOTICE =
   "An import is still running. Keep this tab open. If you close it, the new library may be left incomplete, " +
   "with films missing. You would then have to delete it and import the file again.";
