@@ -81,7 +81,8 @@ describe("MovieDetail", () => {
   async function setup(over: Record<string, unknown> = {}) {
     const cf = {
       getMovie: vi.fn(async (id: string): Promise<unknown> => film(id)),
-      updateMovie: vi.fn(async (id: string, p: object): Promise<unknown> => ({ ...film(id), ...p, content_rev: 9 })),
+      updateMovie: vi.fn(async (id: string, p: object): Promise<unknown> =>
+        ({ ...((await cf.getMovie(id)) as object), ...p, content_rev: 9 })),
       setPicture: vi.fn(),
       setPictureFromUrl: vi.fn(),
       deleteMovie: vi.fn(),
@@ -144,7 +145,9 @@ describe("MovieDetail", () => {
     }
     expect(s.form[key]).toBe(stored);
     await s.save();
-    expect((cf.updateMovie.mock.calls[0] as unknown[])[1]).toMatchObject({ [key]: stored });
+    // Typing that ends on the loaded value is no change, so it is not sent.
+    const loaded = start ? Number(start) * (key === "rating" ? 10 : 1) : key === "number" ? 0 : -1;
+    expect(cf.updateMovie.mock.calls[0][1]).toEqual(stored === loaded ? {} : { [key]: stored });
     expect(s.dirty).toBe(false);
     s.typing = null; // the template's @change / @focusout
     await settle();
@@ -244,9 +247,87 @@ describe("MovieDetail", () => {
     await settle();
     expect(s.dirty).toBe(true);
     expect(await s.save()).toBe(true);
-    expect((cf.updateMovie.mock.calls[0] as unknown[])[1]).toMatchObject({ custom_values: '{"SEEN":"1"}' });
+    expect(cf.updateMovie.mock.calls[0][1]).toEqual({ original_title: "x" });
     await settle();
     expect(s.dirty).toBe(false);
+  });
+
+  /** A server row that another device can edit too. */
+  function server(over: Record<string, unknown> = {}) {
+    const row = film("A", { year: 1999, custom_values: '{"A":"1","B":"1"}', extras: [{ id: "e", title: "t" }], ...over });
+    return {
+      row,
+      getMovie: vi.fn(async () => structuredClone(row)),
+      updateMovie: vi.fn(async (_id: string, p: object): Promise<unknown> =>
+        ({ ...structuredClone(Object.assign(row, structuredClone(p))), content_rev: 2 })),
+    };
+  }
+
+  it("sends only what was edited, and shows the other device's edits after the save", async () => {
+    const { row, ...api } = server();
+    const { s, cf } = await setup(api);
+    Object.assign(row, { year: 2001, custom_values: '{"A":"1","B":"other"}', extras: [{ id: "e", title: "other" }] });
+    s.form.original_title = "x";
+    s.custom.A = "2";
+    expect(await s.save()).toBe(true);
+    expect(cf.updateMovie.mock.calls[0][1]).toEqual({ original_title: "x", custom_values: '{"A":"2","B":"other"}' });
+    expect(s.form.year).toBe(2001);
+    expect(s.custom).toEqual({ A: "2", B: "other" });
+    expect(s.extras).toEqual([{ id: "e", title: "other" }]);
+
+    // The next save starts from what the server returned.
+    s.extras[0].title = "mine";
+    expect(await s.save()).toBe(true);
+    expect(cf.updateMovie.mock.calls[1][1]).toEqual({ extras: [{ id: "e", title: "mine" }] });
+    await settle();
+    expect(s.dirty).toBe(false);
+  });
+
+  it("sends what was typed during a save with the next one, and nothing else", async () => {
+    const { row, ...api } = server();
+    const { s, cf } = await setup(api);
+    s.form.original_title = "first";
+    const saved = s.save();
+    s.form.year = 2005;
+    s.custom.B = "2";
+    s.extras[0].title = "typed";
+    expect(await saved).toBe(false);
+    await settle();
+    expect(s.dirty).toBe(true);
+    expect(cf.updateMovie.mock.calls[0][1]).toEqual({ original_title: "first" });
+    expect(await s.save()).toBe(true);
+    expect(cf.updateMovie.mock.calls[1][1]).toEqual({
+      year: 2005, custom_values: '{"A":"1","B":"2"}', extras: [{ id: "e", title: "typed" }],
+    });
+    expect(row.original_title).toBe("first");
+  });
+
+  it("sends the watched flag along with an edited watch date", async () => {
+    const { row, ...api } = server({ checked: 1, date_watched: 100 });
+    const { s } = await setup(api);
+    Object.assign(row, { checked: 0, date_watched: 0 }); // unwatched on another device
+    s.dateWatched = new Date(2020, 0, 1);
+    await s.save();
+    expect(row.checked).toBe(1);
+  });
+
+  it("still asks before an edit makes a duplicate, by title or custom field", async () => {
+    const { row: _row, ...api } = server();
+    const { s, cf, props } = await setup(api);
+    Object.assign(props, { siblings: [film("B", { custom_values: '{"A":"dup"}' })] });
+    await settle();
+    s.form.original_title = "film B";
+    void s.save();
+    expect(s.dupe.id).toBe("B");
+    s.answerDupe(false);
+    props.settings = { ...fields.DEFAULT_SETTINGS, duplicate_field: "custom_A" };
+    await settle();
+    s.custom.A = "dup";
+    void s.save();
+    expect(s.dupe.id).toBe("B");
+    s.answerDupe(false);
+    await settle();
+    expect(cf.updateMovie).not.toHaveBeenCalled();
   });
 
   it("saves on Ctrl+S, only when dirty and no dialog is open", async () => {

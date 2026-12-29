@@ -119,7 +119,7 @@ export:   browser: GET bundle(D1) → fetch posters(R2) → rowsToCatalog → se
 │   ├── CatalogImport.vue   ← drag/drop upload with poster+row progress
 │   ├── CatalogsView.vue    ← top-level screen: import, list catalogs, export/→Mega, drill into a library
 │   ├── MovieListView.vue   ← two-pane workspace for one catalog: virtualized PrimeVue DataTable (search, watched/watchlist filter, create, field-settings) + MovieDetail; one film's change is patched into the list from the mutation response (`land`); a full `listMovies` (D1 row reads) only when many films changed or the list may be stale; lazy-loaded chunk
-│   ├── MovieDetail.vue     ← edit one movie: poster (upload/URL/OMDb), every field (visibility-aware), custom fields, delete
+│   ├── MovieDetail.vue     ← edit one movie: poster (upload/URL/OMDb), every field (visibility-aware), custom fields, delete; a save sends only what was edited (`editState`), never the whole row, or it undoes another device's edits
 │   ├── ConflictDialog.vue  ← the remote moved (and maybe the library too): pick push/pull, with an opt-in remote compare
 │   ├── OmdbDialog.vue      ← search IMDb, pick a title, fetch OMDb → patch + poster URL
 │   ├── BulkImportDialog.vue ← paste "title + year" lines → auto-match, fetch + create each; lists what wasn't added

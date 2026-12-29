@@ -886,9 +886,10 @@ function setRating(k: string, v: string) {
 // --- save / delete ----------------------------------------------------------
 // Returns true on success, false on failure — the unsaved-changes guard in the
 // parent uses this to decide whether "Save & continue" may proceed.
-// The saved-row snapshot the duplicate check compares against, so an edit that
-// leaves the compared field alone never warns. Refreshed on load and on save.
-let loadedRow: Partial<MovieRow> = {};
+// The film as the server last returned it: a save sends what differs from it, and
+// the duplicate check ignores a field that doesn't. Refreshed on load and on save.
+type Film = MovieRow & { extras: Extra[] };
+let loadedRow: Partial<Film> = {};
 const dupeFieldLabel = computed(() =>
   fieldLabel(props.settings.duplicate_field, props.defs).toLowerCase(),
 );
@@ -896,9 +897,9 @@ const dupeFieldLabel = computed(() =>
 /** Resolves true when the save may go ahead: no collision, or the user chose
  *  "Save anyway". Same warning the add path raises, reached by editing a film
  *  into an existing one instead of creating it. */
-function allowDuplicate(patch: Partial<MovieRow>): Promise<boolean> {
+function allowDuplicate(): Promise<boolean> {
   const hit = findDuplicateOnEdit(
-    props.siblings, loadedRow, patch, props.settings.duplicate_field, form.id,
+    props.siblings, loadedRow, { ...form, custom_values: JSON.stringify(custom) }, props.settings.duplicate_field, form.id,
   );
   if (!hit) return Promise.resolve(true);
   dupe.value = hit;
@@ -911,25 +912,41 @@ function answerDupe(ok: boolean) {
   dupeResolve = null;
 }
 
-/** What a save sends. Not the poster columns: poster changes persist through
- *  their own requests, and a save overlapping one would put the old key back. */
-function editState(): Partial<MovieRow> & { extras: Extra[] } {
-  const { poster_key: _key, pic_path: _path, ...fields } = form;
-  return {
-    ...fields,
-    custom_values: JSON.stringify(custom),
-    extras: extras.value.map((e) => ({ ...e })),
-  };
+/** What a save sends: only what was edited here, so a form left open can't put
+ *  old values back over another device's edits. `custom_values` holds only the
+ *  edited tags. Not the poster columns: poster changes persist through their own
+ *  requests, and a save overlapping one would put the old key back. */
+function editState(): Partial<Film> {
+  const { poster_key: _key, pic_path: _path, custom_values: _custom, extras: _extras, ...fields } = form as Film;
+  const patch: Partial<Film> = Object.fromEntries(
+    Object.entries(fields).filter(([k, v]) => v !== loadedRow[k as keyof Film]),
+  );
+  // A date edit sets both (rule 13), so another device can't split the pair.
+  if ("date_watched" in patch && !props.settings.checked_separate) patch.checked = form.checked;
+  const stored = parseCustom(loadedRow as MovieRow);
+  const edited = Object.entries(custom).filter(([tag, v]) => v !== (stored[tag] ?? ""));
+  if (edited.length) patch.custom_values = JSON.stringify(Object.fromEntries(edited));
+  // shortcut: extras are sent as one list, so the last device to edit them wins; merge by id if that loses edits.
+  if (JSON.stringify(extras.value) !== JSON.stringify(loadedRow.extras ?? [])) {
+    patch.extras = extras.value.map((e) => ({ ...e }));
+  }
+  return patch;
 }
 
 async function save(): Promise<boolean> {
   const id = form.id;
   const patch = editState();
+  const before = { form: { ...form } as Record<string, unknown>, custom: { ...custom }, extras: JSON.stringify(extras.value) };
   // Ask before the write, not after — cancelling leaves the form dirty and open.
-  if (!(await allowDuplicate(patch))) return false;
+  if (!(await allowDuplicate())) return false;
   saving.value = true;
   error.value = "";
   try {
+    // One column holds every custom field: put the edited tags into the newest copy.
+    // shortcut: two devices saving custom fields between this read and the write still collide; merge in the Worker if it happens.
+    if (patch.custom_values) {
+      patch.custom_values = JSON.stringify({ ...parseCustom(await cf.getMovie(id)), ...parseCustom(patch as MovieRow) });
+    }
     // content_rev rides along on the update response so the workspace's sync
     // button stays accurate without a separate catalog refetch. Destructure it
     // out before merging so it never lands as a stray key on `form`.
@@ -939,22 +956,25 @@ async function save(): Promise<boolean> {
       props.onChanged(updated); // stored, but another film is open now
       return true;
     }
-    // Whatever was typed while the request ran stays in the form, unsaved.
-    const typed = JSON.stringify(editState()) !== JSON.stringify(patch);
     // Syncing the server response back into `form`/`extras` mutates the same
     // reactive sources the dirty watcher tracks, and that watcher runs on the
     // next flush (flush:'pre', async). Without this guard it refires *after* we
     // clear `dirty` and re-flags the form dirty, leaving the Save button active.
     // Mirror load(): suppress the watcher across the sync, clear it after flush.
     hydrating.value = true;
+    // Whatever was typed while the request ran stays in the form, unsaved.
     const row = form as Record<string, unknown>;
-    const sent = patch as Record<string, unknown>;
-    for (const [k, v] of Object.entries(movieOnly)) if (row[k] === sent[k]) row[k] = v;
-    loadedRow = { ...movieOnly };
-    if (JSON.stringify(extras.value) === JSON.stringify(patch.extras)) {
+    for (const [k, v] of Object.entries(movieOnly)) if (row[k] === before.form[k]) row[k] = v;
+    const savedCustom = parseCustom(updated);
+    for (const tag of Object.keys({ ...custom, ...savedCustom })) {
+      if (custom[tag] === before.custom[tag]) custom[tag] = savedCustom[tag] ?? "";
+    }
+    loadedRow = { ...loadedRow, ...movieOnly, extras: savedExtras };
+    if (JSON.stringify(extras.value) === before.extras) {
       extras.value = (savedExtras ?? []).map((e) => ({ ...e }));
       openSet.clear();
     }
+    const typed = Object.keys(editState()).length > 0;
     dirty.value = typed;
     props.onChanged(updated);
     await nextTick();
