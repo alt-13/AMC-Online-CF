@@ -170,6 +170,7 @@ import {
   linkedLibraries,
 } from "./cloud";
 import ConfirmDialog from "./ConfirmDialog.vue";
+import { replacedLetters } from "./syncstatus";
 import { connectorFor, providerList, type CloudAmcFile } from "./connector";
 import type { CatalogRow } from "./api";
 import { withWakeLock } from "./wakelock";
@@ -340,9 +341,9 @@ onBeforeUnmount(() => { gone = true; });
 /** Importing replaces the library already linked to this file; ask first when
  *  that one holds edits the cloud file does not, or may hold letters it can't. */
 async function mayReplace(f: CloudAmcFile, linked: CatalogRow[]): Promise<boolean> {
-  const legacy = linked.some((c) => c.text_encoding !== "utf-8");
+  const letters = linked.map(replacedLetters).find(Boolean) ?? "";
   const pending = linked.reduce((n, c) => n + Math.max(0, c.content_rev - c.synced_rev), 0);
-  if (!pending && !legacy) return true;
+  if (!pending && !letters) return true;
   const names = linked.map((c) => `"${c.name || "(untitled)"}"`).join(", ");
   try {
     return await new Promise<boolean>((resolve) => {
@@ -355,9 +356,7 @@ async function mayReplace(f: CloudAmcFile, linked: CatalogRow[]): Promise<boolea
           (pending
             ? ` ${pending} change${pending === 1 ? " was" : "s were"} never synced to the cloud.`
             : "") +
-          (legacy
-            ? ' Letters that the .amc file can\'t store come back as their replacement (such as "a" for "ā").'
-            : ""),
+          (letters && ` ${letters}`),
         settle: resolve,
       };
     });

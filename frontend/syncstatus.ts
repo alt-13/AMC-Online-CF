@@ -96,6 +96,14 @@ export function formatTransfer(phase: string, done: number, total: number): stri
   return `${phase} ${done}/${total}`;
 }
 
+/** What the user must know before a cloud file replaces `cat`: its codepage may
+ *  lack letters the library holds (CLAUDE.md rule 5). "" for a UTF-8 library. */
+export function replacedLetters(cat: CatalogRow): string {
+  return cat.text_encoding === "utf-8"
+    ? ""
+    : 'Letters that the .amc file can\'t store come back as their replacement (such as "a" for "ā").';
+}
+
 /**
  * May a push skip the upload because the rebuilt bytes are what is already up
  * there? Only when the remote file is KNOWN to exist. Byte-equality alone is

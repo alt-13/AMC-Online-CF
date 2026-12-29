@@ -11,12 +11,14 @@
 # LEFT UNTOUCHED — a re-run never silently rotates them (rotate deliberately with
 # `npx wrangler secret put <NAME>`).
 #
-# ROTATION CAVEAT: stored Mega credentials are encrypted with ENCRYPTION_SECRET
-# (which falls back to AUTH_SECRET when unset). Rotate the secret that encrypts
-# them and every saved credential becomes undecryptable — the app now surfaces
-# that as a 409 asking the user to reconnect, rather than a silent 500. Setting a
-# dedicated ENCRYPTION_SECRET below lets you rotate AUTH_SECRET (JWT signing) on
-# its own without touching stored credentials.
+# ROTATION CAVEAT: the saved logins of all cloud providers and the saved OMDb and
+# TMDB keys are encrypted with ENCRYPTION_SECRET (which falls back to AUTH_SECRET
+# when unset). Rotate the secret that encrypts them, or add ENCRYPTION_SECRET to a
+# setup that had none, and they all become undecryptable and must be entered again:
+# cloud sync asks to connect the provider again; OMDb and TMDB lookups fail with a
+# message to re-enter the key in Settings, but a film's header just shows no new
+# ratings or streaming offers. With a dedicated ENCRYPTION_SECRET, AUTH_SECRET (JWT
+# signing) can be rotated on its own without touching what is saved.
 #
 # Usage:  ./setup.sh
 set -euo pipefail
@@ -34,6 +36,10 @@ say "Checking Cloudflare login"
 # --json: plain `whoami` exits 0 even when logged out.
 $WRANGLER whoami --json >/dev/null 2>&1 || $WRANGLER login
 
+# JS that reads the JSON array wrangler printed (on stdin) into `rows`. The regex
+# skips any non-JSON lines around the array; without an array it throws.
+READ_ROWS='const rows = JSON.parse(require("fs").readFileSync(0, "utf8").match(/^\[(\]|\r?\n[\s\S]*?^\])/m)[0]);'
+
 # --- 1. D1 database -------------------------------------------------------
 say "D1 database ($DB_NAME)"
 # The committed database_id belongs to whoever committed it, so check it against
@@ -48,13 +54,11 @@ lookup_failed() {
 }
 db_list="$($WRANGLER d1 list --json)" || lookup_failed
 # Prints the configured id if this account has it, else the id of the database
-# named $DB_NAME, else nothing. The regex skips any non-JSON lines around the array.
-db_id="$(printf '%s\n' "$db_list" | node -e '
+# named $DB_NAME, else nothing.
+db_id="$(printf '%s\n' "$db_list" | node -e "$READ_ROWS"'
   const [, id, name] = process.argv;
-  const out = require("fs").readFileSync(0, "utf8");
-  const dbs = JSON.parse(out.match(/^\[(\]|\r?\n[\s\S]*?^\])/m)[0]);
-  if (!dbs.every((d) => d.uuid && d.name)) throw new Error("unexpected d1 list output");
-  const db = dbs.find((d) => d.uuid === id) || dbs.find((d) => d.name === name);
+  if (!rows.every((d) => d.uuid && d.name)) throw new Error("unexpected d1 list output");
+  const db = rows.find((d) => d.uuid === id) || rows.find((d) => d.name === name);
   if (db) console.log(db.uuid);
 ' -- "$cur_id" "$DB_NAME" 2>/dev/null)" || lookup_failed
 if [ -z "$db_id" ]; then
@@ -125,8 +129,9 @@ put_secret() {  # name  value
 say "Secrets"
 # Snapshot the secrets already set, so a re-run NEVER silently rotates one.
 # Rotating AUTH_SECRET invalidates every session; rotating the key that encrypts
-# stored Mega credentials makes them unreadable. Both are set only if missing.
-# A failed lookup must abort: treating it as "none set" would overwrite live ones.
+# saved cloud logins and OMDb/TMDB keys makes them unreadable. Both are set only if
+# missing. A failed lookup must abort: treating it as "none set" would overwrite
+# live ones.
 secrets_failed() {
   echo "$secret_list"
   echo "Could not list the Worker's secrets — no secrets changed, nothing deployed."
@@ -134,12 +139,10 @@ secrets_failed() {
   exit 1
 }
 if secret_list="$($WRANGLER secret list 2>&1)"; then
-  # One name per line. The regex skips any non-JSON lines around the array.
-  existing_secrets="$(printf '%s\n' "$secret_list" | node -e '
-    const out = require("fs").readFileSync(0, "utf8");
-    const secrets = JSON.parse(out.match(/^\[(\]|\r?\n[\s\S]*?^\])/m)[0]);
-    if (!secrets.every((s) => s.name)) throw new Error("unexpected secret list output");
-    for (const s of secrets) console.log(s.name);
+  # One name per line.
+  existing_secrets="$(printf '%s\n' "$secret_list" | node -e "$READ_ROWS"'
+    if (!rows.every((s) => s.name)) throw new Error("unexpected secret list output");
+    for (const s of rows) console.log(s.name);
   ' 2>/dev/null)" || secrets_failed
 elif grep -qE 'Worker "[^"]+" not found\.' <<<"$secret_list"; then
   existing_secrets=""  # first run: `secret put` below creates the Worker
@@ -162,10 +165,9 @@ else
   [ -z "${auth_secret:-}" ] && echo "  (generated — you never need to see it; it stays in Cloudflare)"
 fi
 
-# ENCRYPTION_SECRET: encrypts stored Mega credentials. Kept separate from
-# AUTH_SECRET so JWT-signing can be rotated without bricking saved credentials.
-# Set only the FIRST time — regenerating it would make existing credentials
-# undecryptable (users then get a 409 asking to reconnect).
+# ENCRYPTION_SECRET: encrypts saved cloud logins and OMDb/TMDB keys. Kept separate
+# from AUTH_SECRET so JWT-signing can be rotated without bricking them. Set only
+# the FIRST time — see the ROTATION CAVEAT at the top.
 if has_secret ENCRYPTION_SECRET; then
   echo "  ENCRYPTION_SECRET already set — leaving it untouched"
 else

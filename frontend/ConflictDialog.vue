@@ -80,9 +80,8 @@
       <span>{{ diff.differing }} differ<em v-if="diff.samples.differing.length" class="text-muted"> — {{ diff.samples.differing.join(", ") }}</em></span>
     </div>
 
-    <p v-if="catalog.text_encoding !== 'utf-8'" class="text-xs text-muted mb-3">
-      If you take the remote version, letters that the .amc file can't store come back
-      as their replacement (such as "a" for "ā").
+    <p v-if="replacedLetters(catalog)" class="text-xs text-muted mb-3">
+      If you take the remote version: {{ replacedLetters(catalog) }}
     </p>
 
     <p v-if="busy === 'remote'" class="text-sm mb-3">{{ transfers[catalog.id]?.notice }}</p>
@@ -120,6 +119,7 @@ import { parseCatalog } from "../amc/parser";
 import { detectEncoding, toReadable } from "../amc/transcode";
 import { summarizeDiff, type DiffSummary } from "./syncdiff";
 import { dropCachedAmc } from "./amccache";
+import { replacedLetters } from "./syncstatus";
 import {
   downloadOriginBytes, syncCatalogToOrigin, reimportFromOrigin, transfers,
 } from "./cloud";

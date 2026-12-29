@@ -118,7 +118,7 @@ export:   browser: GET bundle(D1) → fetch posters(R2) → rowsToCatalog → se
 │   ├── CloudSync.vue       ← provider picker + connect + list + import; auto-reconnect
 │   ├── CatalogImport.vue   ← drag/drop upload with poster+row progress
 │   ├── CatalogsView.vue    ← top-level screen: import, list catalogs, export/→Mega, drill into a library
-│   ├── MovieListView.vue   ← two-pane workspace for one catalog: virtualized PrimeVue DataTable (search, watched/watchlist filter, create, field-settings) + MovieDetail; one film's change is patched into the list from the mutation response (`land`), never a full `listMovies` (D1 row reads); lazy-loaded chunk
+│   ├── MovieListView.vue   ← two-pane workspace for one catalog: virtualized PrimeVue DataTable (search, watched/watchlist filter, create, field-settings) + MovieDetail; one film's change is patched into the list from the mutation response (`land`); a full `listMovies` (D1 row reads) only when many films changed or the list may be stale; lazy-loaded chunk
 │   ├── MovieDetail.vue     ← edit one movie: poster (upload/URL/OMDb), every field (visibility-aware), custom fields, delete
 │   ├── ConflictDialog.vue  ← the remote moved (and maybe the library too): pick push/pull, with an opt-in remote compare
 │   ├── OmdbDialog.vue      ← search IMDb, pick a title, fetch OMDb → patch + poster URL

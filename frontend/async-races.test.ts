@@ -770,7 +770,7 @@ describe("ConflictDialog", () => {
 
   it("lets Cancel and Compare be clicked while idle", async () => {
     const comp = await loadSfc("./ConflictDialog.vue", {
-      vue: Vue, "./api": { cf: { catalogInfo: async () => fresh } }, "./cloud": {},
+      vue: Vue, "./api": { cf: { catalogInfo: async () => fresh } }, "./cloud": {}, "./syncstatus": syncstatus,
       "primevue/button": { default: Button },
       "primevue/dialog": { default: (_p: object, { slots }: Vue.SetupContext) => [slots.default?.(), slots.footer?.()] },
     }, true);
@@ -787,7 +787,7 @@ describe("ConflictDialog", () => {
     for (const [choice, shown] of [["Take remote", true], ["Push mine", false]] as const) {
       let dialog!: Vue.Slots;
       const comp = await loadSfc("./ConflictDialog.vue", {
-        vue: Vue, "./api": { cf: { catalogInfo: async () => fresh } },
+        vue: Vue, "./api": { cf: { catalogInfo: async () => fresh } }, "./syncstatus": syncstatus,
         "./cloud": { transfers: { c: { notice } }, reimportFromOrigin: never, syncCatalogToOrigin: never },
         "primevue/button": { default: () => null },
         "primevue/dialog": { default: (_p: object, { slots }: Vue.SetupContext) => { dialog = slots; return null; } },
@@ -934,7 +934,7 @@ describe("ConflictDialog", () => {
   it.each([["utf-8", false], ["windows-1252", true]])("taking the cloud file of a %s library warns of replaced letters: %s", async (text_encoding, warns) => {
     const row = { ...catalog, text_encoding };
     const dialog = await loadSfc("./ConflictDialog.vue", {
-      vue: Vue, "./api": { cf: { catalogInfo: async () => fresh } }, "./cloud": {},
+      vue: Vue, "./api": { cf: { catalogInfo: async () => fresh } }, "./cloud": {}, "./syncstatus": syncstatus,
       "primevue/button": { default: Button },
       "primevue/dialog": { default: (_p: object, { slots }: Vue.SetupContext) => slots.default?.() },
     }, true);
@@ -960,7 +960,7 @@ describe("ConflictDialog", () => {
       vue: Vue, "primevue/button": { default: () => null },
       "primevue/dialog": { default: (_p: object, { slots }: Vue.SetupContext) => slots.default?.() },
     }, true);
-    const html = await renderToString(Vue.createSSRApp(comp, { title: "t", items: ["Ida", "Paweł"] }));
+    const html = await renderToString(Vue.createSSRApp(comp, { title: "t", items: ["Ida", "Paweł"] }).directive("tooltip", {}));
     expect(html.match(/<li/g)).toHaveLength(2);
     expect(html).toContain("Paweł");
   });
@@ -1116,7 +1116,7 @@ describe("closing the tab", () => {
     vi.spyOn(realCf, "listCatalogs").mockResolvedValue([]);
     await realCloud.connect("mega", {});
     const { s, unmount } = mount(await loadSfc("./CloudSync.vue", {
-      vue: Vue, "./cloud": { ...realCloud, loadCloudConfig: async () => {} }, "./connector": connectors, "./wakelock": { withWakeLock },
+      vue: Vue, "./cloud": { ...realCloud, loadCloudConfig: async () => {} }, "./connector": connectors, "./wakelock": { withWakeLock }, "./syncstatus": syncstatus,
     }), {});
     void s.pullFile(file);
     return { s, unmount };
@@ -1192,7 +1192,7 @@ describe("closing the tab", () => {
     const clean = { ...catalog, name: "other", text_encoding: "utf-8", content_rev: 3, synced_rev: 3 };
     const pull = vi.fn(async () => "new");
     const { s, unmount } = mount(await loadSfc("./CloudSync.vue", {
-      vue: Vue, "./connector": connectors, "./wakelock": { withWakeLock },
+      vue: Vue, "./connector": connectors, "./wakelock": { withWakeLock }, "./syncstatus": syncstatus,
       "./cloud": { ...realCloud, loadCloudConfig: async () => {}, linkedLibraries: async () => [row, clean], pull },
     }), {});
     for (const ok of [false, true]) {

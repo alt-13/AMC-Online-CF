@@ -182,7 +182,7 @@ import { cf, downloadAmcFile, UnfinishedReimportError, session, type CatalogRow 
 import { providerLabel } from "./connector";
 import { cloudSession, syncCatalogToOrigin, pushAdoptingOrigin, findPushTarget, RemoteMovedError, reimportFromOrigin, switchProvider, CloudLoginRequiredError, cloudSettings, checkRemoteStates, transfers, anyTransferActive, importNotices } from "./cloud";
 import { parseSourceRef, splitLocator, suggestPath, targetPath } from "./cloudref";
-import { deriveStatus, formatTransfer } from "./syncstatus";
+import { deriveStatus, formatTransfer, replacedLetters } from "./syncstatus";
 import { pushView } from "./nav";
 import ConflictDialog from "./ConflictDialog.vue";
 
@@ -311,6 +311,7 @@ async function onReimport(c: CatalogRow) {
     // The row in the list may predate edits made elsewhere, so count afresh.
     const { content_rev, synced_rev } = await cf.catalogInfo(c.id);
     const pending = Math.max(0, content_rev - synced_rev);
+    const letters = replacedLetters(c);
     const res = await ask({
       title: "Re-import from the cloud",
       message:
@@ -318,9 +319,7 @@ async function onReimport(c: CatalogRow) {
         (pending
           ? `${pending} unsynced change${pending === 1 ? "" : "s"} will be lost.`
           : "This library has no unsynced changes.") +
-        (c.text_encoding !== "utf-8"
-          ? ' Letters that the .amc file can\'t store come back as their replacement (such as "a" for "ā").'
-          : ""),
+        (letters && ` ${letters}`),
       confirmLabel: "Re-import",
       danger: pending > 0,
     });
